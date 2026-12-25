@@ -8,6 +8,7 @@
 
 import { DEFAULT_GATEWAY, USER_AGENT, type OfficeAceAccount } from './protocol.ts'
 import { signV11 } from './signer.ts'
+import { parseOfficeAceRateRules, type OfficeAceRateRule } from './rates.ts'
 
 /** 账号网关 base（以 /v2 结尾）；没记就用默认网关。 */
 export function baseUrlOf(a: OfficeAceAccount): string {
@@ -100,7 +101,15 @@ export async function subscriptionOf(a: OfficeAceAccount, signal?: AbortSignal):
 }
 
 /** 模型倍率：`model_name -> cost_coefficient`（如 0.18）。 */
-export async function modelRates(a: OfficeAceAccount, signal?: AbortSignal): Promise<Record<string, number>> {
+export interface OfficeAceTokenRateTable {
+  /** `model_name -> cost_coefficient` 顶层基准倍率。 */
+  cost: Record<string, number>
+  /** `model_name -> credit_cost_rules` 分时段规则（含夜间优惠等）。 */
+  rules: Record<string, OfficeAceRateRule[]>
+}
+
+/** 拉取 `/v1/model-token-rates`，同时保留顶层基准倍率与 `credit_cost_rules` 分时段规则。 */
+export async function modelTokenRates(a: OfficeAceAccount, signal?: AbortSignal): Promise<OfficeAceTokenRateTable> {
   const url = hostOf(a) + '/v1/model-token-rates'
   const headers = signV11({
     method: 'GET',
@@ -112,13 +121,21 @@ export async function modelRates(a: OfficeAceAccount, signal?: AbortSignal): Pro
   if (!res.ok) throw new Error(`OfficeAce 倍率 HTTP ${res.status}`)
   const doc: any = await res.json().catch(() => ({}))
   const list: any[] = Array.isArray(doc?.models) ? doc.models : []
-  const out: Record<string, number> = {}
+  const cost: Record<string, number> = {}
+  const rules: Record<string, OfficeAceRateRule[]> = {}
   for (const m of list) {
-    const name = String(m?.model_name ?? '')
+    const name = String(m?.model_name ?? '').trim()
+    if (name === '') continue
     const coef = Number(m?.cost_coefficient)
-    if (name !== '' && Number.isFinite(coef)) out[name] = coef
+    if (Number.isFinite(coef)) cost[name] = coef
+    const r = parseOfficeAceRateRules(m?.credit_cost_rules ?? m?.creditCostRules)
+    if (r.length > 0) rules[name] = r
   }
-  return out
+  return { cost, rules }
+}
+
+export async function modelRates(a: OfficeAceAccount, signal?: AbortSignal): Promise<Record<string, number>> {
+  return (await modelTokenRates(a, signal)).cost
 }
 
 /** 领取当日签到 / 新人礼（幂等 POST，返回更新后的订阅）。 */

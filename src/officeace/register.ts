@@ -11,9 +11,10 @@
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { CodeArtsCatalog } from '../catalog.ts'
 import { createOfficeAceAdapter } from './adapter.ts'
-import { toCatalogModels } from './catalog.ts'
+import { toCatalogModels, toOfficeAcePresetModels } from './catalog.ts'
 import { getOfficeAceCreditCache, claimOfficeAceAccount, type OfficeAceCreditCache } from './credits.ts'
 import { OFFICEACE_DISPLAY_NAME, OFFICEACE_PROVIDER, type OfficeAceAccount } from './protocol.ts'
+import { officeAceEffectiveRate, type OfficeAceRateRule } from './rates.ts'
 import { createOfficeAceShim, type OfficeAceShim } from './shim.ts'
 import {
   readOfficeAceAccount,
@@ -23,7 +24,7 @@ import {
   readOfficeAceUnavailable,
 } from './store.ts'
 import { localDateKey } from './usage.ts'
-import { liveModels, modelRates, type GatewayModel } from './upstream.ts'
+import { liveModels, modelTokenRates, type GatewayModel } from './upstream.ts'
 
 export interface OfficeAceRegisterContext {
   llm: {
@@ -69,12 +70,13 @@ function fmtRatio(r: number): string {
   return `x${Number(r.toFixed(4)).toFixed(2)}`
 }
 
-/** 把上游模型列表 + 倍率 + 本地覆盖映射成目录项。 */
+/** 把上游模型列表 + 倍率（含可选分时段规则）+ 本地覆盖映射成目录项。 */
 export function buildOfficeAceCatalog(
   list: readonly GatewayModel[],
   rates: Readonly<Record<string, number>>,
   settings = readOfficeAceSettings(),
   unavailable: Readonly<Record<string, unknown>> = readOfficeAceUnavailable(),
+  rateOptions?: { rules?: Readonly<Record<string, readonly OfficeAceRateRule[]>>; now?: Date },
 ) {
   // 对齐码道：选择器模型名固定带倍率后缀；底栏模型/倍率由 modelDetail 开关控制。
   const ctxOverrides = settings.contextWindowOverrides ?? {}
@@ -83,7 +85,8 @@ export function buildOfficeAceCatalog(
     .filter((m) => unavailable[m.id.trim().toLowerCase()] === undefined)
     .map((m) => {
     const baseName = m.name || m.id
-    const r = rates[m.id] ?? rates[m.name]
+    const rules = rateOptions?.rules?.[m.id] ?? rateOptions?.rules?.[m.name]
+    const r = officeAceEffectiveRate(rates[m.id] ?? rates[m.name], rules, rateOptions?.now)
     const ratioText = r !== undefined && Number.isFinite(r) ? fmtRatio(r) : undefined
     const ctxOv = ctxOverrides[m.id]
     const maxOv = maxOverrides[m.id]
@@ -117,9 +120,10 @@ export async function registerOfficeAce(
   const catalog = new CodeArtsCatalog()
   let lastList: GatewayModel[] = []
   let lastRates: Record<string, number> = {}
+  let lastRules: Record<string, OfficeAceRateRule[]> = {}
 
   const applyCatalog = (): void => {
-    catalog.set(buildOfficeAceCatalog(lastList, lastRates))
+    catalog.set(buildOfficeAceCatalog(lastList, lastRates, readOfficeAceSettings(), readOfficeAceUnavailable(), { rules: lastRules }))
     try {
       ctx.emit?.('llm/models-updated', OFFICEACE_PROVIDER)
     } catch {
@@ -128,21 +132,26 @@ export async function registerOfficeAce(
   }
 
   const loadModels = async (acct: OfficeAceAccount): Promise<void> => {
-    const freshList = await liveModels(acct)
+    // 只把官方预置模型放进目录（与官方软件「预置模型」下拉一致），剔除网关未进预置的型号。
+    const freshList = toOfficeAcePresetModels(await liveModels(acct))
     let freshRates: Record<string, number> = lastRates
+    let freshRules: Record<string, OfficeAceRateRule[]> = lastRules
     try {
-      freshRates = await modelRates(acct)
+      const table = await modelTokenRates(acct)
+      freshRates = table.cost
+      freshRules = table.rules
     } catch {
       /* 倍率拉不到沿用旧值 */
     }
     lastList = freshList
     lastRates = freshRates
+    lastRules = freshRules
     applyCatalog()
   }
   const shim = createOfficeAceShim({
     getAccount: accountProvider,
     onModels: (list: GatewayModel[]) => {
-      lastList = list
+      lastList = toOfficeAcePresetModels(list)
       applyCatalog()
     },
     logger: ctx.logger,
@@ -175,10 +184,12 @@ export async function registerOfficeAce(
 
   let released = false
   let autoclaimTimer: ReturnType<typeof setInterval> | undefined
+  let rateRefreshTimer: ReturnType<typeof setInterval> | undefined
   const release = (): void => {
     if (released) return
     released = true
     if (autoclaimTimer !== undefined) clearInterval(autoclaimTimer)
+    if (rateRefreshTimer !== undefined) clearInterval(rateRefreshTimer)
     try {
       releaseAdapter()
     } catch {
@@ -226,6 +237,31 @@ export async function registerOfficeAce(
     void runAutoclaim()
     autoclaimTimer = setInterval(() => void runAutoclaim(), 60_000)
     ;(autoclaimTimer as { unref?: () => void }).unref?.()
+  } catch {
+    /* ignore */
+  }
+
+  // 分时倍率按当前时刻匹配（官方同样每 30s 重算一次）：只在跨时段导致标签变化时才重建并通知宿主，
+  // 平时 30s 空转不产生任何网络请求或宿主事件。
+  try {
+    rateRefreshTimer = setInterval(() => {
+      if (lastList.length === 0) return
+      const next = buildOfficeAceCatalog(lastList, lastRates, readOfficeAceSettings(), readOfficeAceUnavailable(), {
+        rules: lastRules,
+      })
+      const cur = catalog.current()
+      const sigOf = (list: ReadonlyArray<{ id: string; name: string }>): string =>
+        list.map((m) => `${m.id}\0${m.name}`).join('\n')
+      if (sigOf(next) !== sigOf(cur)) {
+        catalog.set(next)
+        try {
+          ctx.emit?.('llm/models-updated', OFFICEACE_PROVIDER)
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 30_000)
+    ;(rateRefreshTimer as { unref?: () => void }).unref?.()
   } catch {
     /* ignore */
   }
