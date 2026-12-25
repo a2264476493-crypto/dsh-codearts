@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { stripModelSuffixes } from '../src/catalog.ts'
-import { toOfficeAcePresetModels } from '../src/officeace/catalog.ts'
+import { partitionOfficeAceModels } from '../src/officeace/catalog.ts'
 import {
   hasOfficeAceNightDiscount,
   officeAceEffectiveRate,
   parseOfficeAceRateRules,
   resolveActiveOfficeAceRateRule,
 } from '../src/officeace/rates.ts'
-import { buildOfficeAceCatalog } from '../src/officeace/register.ts'
+import { buildOfficeAceCatalog, resolveOfficeAceEffectiveEnabled } from '../src/officeace/register.ts'
+import { buildOfficeAceExtraSelectionPayload } from '../src/officeace/routes.ts'
 
 const NIGHT_RULES = parseOfficeAceRateRules([
   {
@@ -60,11 +61,11 @@ describe('OfficeAce 分时段倍率（credit_cost_rules）', () => {
   })
 
   it('选择器倍率后缀使用当前生效倍率两位小数（对齐官方夜间 0.49 / 0.12）', () => {
-    const list = toOfficeAcePresetModels([
+    const rates = { 'glm-5.2': 0.7, 'deepseek-v4.1-flash-1017': 0.18 }
+    const list = partitionOfficeAceModels([
       { id: 'glm-5.2' },
       { id: 'deepseek-v4.1-flash-1017' },
-    ])
-    const rates = { 'glm-5.2': 0.7, 'deepseek-v4.1-flash-1017': 0.18 }
+    ], rates).main
     const rules = {
       'glm-5.2': NIGHT_RULES,
       'deepseek-v4.1-flash-1017': parseOfficeAceRateRules([
@@ -96,7 +97,7 @@ describe('OfficeAce 分时段倍率（credit_cost_rules）', () => {
       ),
     ).toBe(false)
 
-    const list = toOfficeAcePresetModels([{ id: 'glm-5.3' }])
+    const list = partitionOfficeAceModels([{ id: 'glm-5.3' }], { 'glm-5.3': 0.79 }).main
     const catalog = buildOfficeAceCatalog(list, { 'glm-5.3': 0.79 }, {}, {}, {
       rules: { 'glm-5.3': parseOfficeAceRateRules([{ condition_type: 'always', credit_cost_coefficient: '0.79' }]) },
       now: new Date('2026-12-25T14:00:00Z'),
@@ -111,15 +112,12 @@ describe('OfficeAce 分时段倍率（credit_cost_rules）', () => {
   })
 })
 
-describe('OfficeAce 官方预置模型清单（与官方软件预置下拉一致）', () => {
-  it('只保留官方白名单交集、剔除未进预置型号并按官方名称与顺序输出', () => {
+describe('OfficeAce 费率表驱动模型名单与网关额外型号', () => {
+  it('主列表 = 费率表 ∩ 网关 /models（不写死白名单），非费率型号进 extra 且过滤 -router 与大小写重复', () => {
     const raw = [
       { id: 'openpangu-2.1-pro' },
       { id: 'glm-5.3' },
       { id: 'glm-5.2' },
-      { id: 'kimi-k3' },
-      { id: 'kimi-k3.1-pro-highspeed' },
-      { id: 'glm-5.3-flash' },
       { id: 'glm-5.4', context_length: 1_000_000 },
       { id: 'GLM-5.4' },
       { id: 'deepseek-v4-flash-0731' },
@@ -129,28 +127,91 @@ describe('OfficeAce 官方预置模型清单（与官方软件预置下拉一致
       { id: 'deepseek-v4.1-flash-1017' },
       { id: 'deepseek-v4.1-flash-1017-zx' },
     ]
-    const preset = toOfficeAcePresetModels(raw)
-    expect(preset.map((m) => m.id)).toEqual([
+    // 官方费率表新增一个全新型号 future-model-x 时，只要网关也下发就自动进 main；费率表里的退役型号 glm-5.1 不在网关则不出现。
+    const rates = {
+      'glm-5.3': 0.79,
+      'glm-5.2': 0.7,
+      'deepseek-v4-flash-0731': 0.27,
+      'deepseek-v4.1-flash': 0.18,
+      'deepseek-v4.1-flash-1017': 0.18,
+      'openpangu-2.1-pro': 0.07,
+      'glm-5.1': 0.67,
+    }
+    const { main, extra } = partitionOfficeAceModels(raw, rates)
+    expect(main.map((m) => m.id)).toEqual([
       'glm-5.3',
       'glm-5.2',
-      'glm-5.3-flash',
-      'kimi-k3',
-      'kimi-k3.1-pro-highspeed',
       'deepseek-v4-flash-0731',
       'deepseek-v4.1-flash',
       'deepseek-v4.1-flash-1017',
       'openpangu-2.1-pro',
     ])
-    expect(preset.map((m) => m.name)).toEqual([
-      'GLM-5.3',
-      'GLM-5.2',
-      'GLM-5.3-Flash',
-      'Kimi-K3',
-      'Kimi-K3.1-Pro-Highspeed',
-      'DeepSeek-V4-Flash-0731',
-      'DeepSeek-V4.1-Flash',
-      'DeepSeek-V4.1-Flash-1017',
-      'openPangu-2.1-Pro',
-    ])
+    expect(extra.map((m) => m.id)).toEqual(['deepseek-v4.1-flash-0930', 'glm-5.4'])
+    expect(extra.map((m) => m.id)).not.toContain('glm-5.2-router')
+    // 未来上架新型号时自动进主列表
+    const future = partitionOfficeAceModels([{ id: 'brand-new-1' }], { 'brand-new-1': 1.2 })
+    expect(future.main.map((m) => m.id)).toEqual(['brand-new-1'])
+    expect(future.extra).toHaveLength(0)
+  })
+
+  it('`-zx` 与历史别名归一只针对有官方费率的型号', () => {
+    const { main, extra } = partitionOfficeAceModels(
+      [{ id: 'glm-5.3-zx' }, { id: 'glm-5.3' }, { id: 'deepseek-v4-flash' }, { id: 'glm-5.4-zx' }],
+      { 'glm-5.3': 0.79, 'deepseek-v4-flash-0731': 0.27 },
+    )
+    expect(main.map((m) => m.id)).toEqual(['glm-5.3', 'deepseek-v4-flash-0731'])
+    expect(extra.map((m) => m.id)).toEqual(['glm-5.4-zx'])
+  })
+
+  it('额外型号倍率：自定义倍率兜底，官方费率表一旦公布立即覆盖自定义倍率且不冒领绿叶', () => {
+    const item = [{ id: 'glm-5.4' }]
+    const customOnly = buildOfficeAceCatalog(item, {}, {}, {}, { extraRatios: { 'glm-5.4': 0.49 } })
+    expect(customOnly.map((m) => m.name)).toEqual(['GLM-5.4 · x0.49'])
+    expect(customOnly[0]?.nightDiscount).toBeUndefined()
+
+    // 源码不写死 0.49：不给自定义倍率就不显示倍率
+    const noRatio = buildOfficeAceCatalog(item, {}, {}, {}, {})
+    expect(noRatio.map((m) => m.name)).toEqual(['GLM-5.4'])
+
+    // 官方后续公布 glm-5.4 倍率（含大小写不同与分时规则）时，永远优先官方值
+    const officialLater = buildOfficeAceCatalog(
+      item,
+      { 'GLM-5.4': 0.66 },
+      {},
+      {},
+      { rules: { 'glm-5.4': NIGHT_RULES }, extraRatios: { 'glm-5.4': 0.49 }, now: new Date('2026-12-25T14:00:00Z') },
+    )
+    expect(officialLater.map((m) => m.name)).toEqual(['GLM-5.4 🌿 · x0.49']) // 夜间时段官方 0.49
+    const officialDay = buildOfficeAceCatalog(
+      item,
+      { 'GLM-5.4': 0.66 },
+      {},
+      {},
+      { rules: { 'glm-5.4': NIGHT_RULES }, extraRatios: { 'glm-5.4': 0.12 }, now: new Date('2026-12-25T04:00:00Z') },
+    )
+    expect(officialDay.map((m) => m.name)).toEqual(['GLM-5.4 🌿 · x0.70']) // 日间时段官方 0.70，自定义 0.12 被忽略
+  })
+
+  it('适配器启用过滤不会误滤已勾选额外型号；额外型号行展示可用状态', () => {
+    expect(resolveOfficeAceEffectiveEnabled(undefined, ['glm-5.4'])).toBeUndefined()
+    expect(resolveOfficeAceEffectiveEnabled([], ['glm-5.4'])).toBeUndefined()
+    expect(resolveOfficeAceEffectiveEnabled(['glm-5.3'], ['glm-5.4'])).toEqual(['glm-5.3', 'glm-5.4'])
+
+    const items = [
+      { id: 'glm-5.4', name: 'GLM-5.4 · x0.49', ratio: 'x0.49', contextWindow: 200_000, maxTokens: 8192, supportsImages: false },
+      { id: 'broken-x', name: 'broken-x', contextWindow: 32_000, maxTokens: 4096, supportsImages: false },
+    ]
+    const payload = buildOfficeAceExtraSelectionPayload(
+      items,
+      ['glm-5.4', 'broken-x'],
+      { 'glm-5.4': 0.49 },
+      { 'broken-x': { id: 'broken-x', reason: 'ModelArts.81009 not exist', at: 1 } },
+      { 'glm-5.3': 0.79 },
+    )
+    expect(payload.choices[0]).toMatchObject({ id: 'glm-5.4', name: 'GLM-5.4', available: true, enabled: true, officialRatio: false, customRatio: 0.49, ratio: 'x0.49' })
+    expect(payload.choices[1]).toMatchObject({ id: 'broken-x', available: false, enabled: false, unavailableReason: 'ModelArts.81009 not exist' })
+
+    const promoted = buildOfficeAceExtraSelectionPayload(items, ['glm-5.4'], {}, {}, { 'glm-5.4': 0.66 })
+    expect(promoted.choices[0]?.officialRatio).toBe(true)
   })
 })

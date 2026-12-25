@@ -41,8 +41,11 @@ import {
   readActiveOfficeAceId,
   readOfficeAceAccounts,
   readOfficeAceEnabledModels,
+  readOfficeAceModelsConfig,
   readOfficeAceSettings,
   writeOfficeAceAccount,
+  writeOfficeAceEnabledModels,
+  writeOfficeAceExtraSelection,
 } from '../src/officeace/store.ts'
 import { officeAceUsageSnapshot } from '../src/officeace/usage.ts'
 import { createOfficeAceShim } from '../src/officeace/shim.ts'
@@ -160,15 +163,36 @@ function baseDeps(overrides: Partial<OfficeAceRoutesDeps> = {}): OfficeAceRoutes
 }
 
 describe('officeace fitChatBody', () => {
-  it('strips thinking params for glm-5.3 and bumps max_tokens', () => {
+  it('keeps thinking params for glm-5.3, adds thinking enabled and bumps max_tokens', () => {
     const out = JSON.parse(
       fitChatBody(
-        JSON.stringify({ model: 'glm-5.3', messages: [], thinking: { type: 'enabled' }, reasoning_effort: 'high', max_tokens: 100 }),
+        JSON.stringify({ model: 'glm-5.3', messages: [], reasoning_effort: 'high', max_tokens: 100 }),
       ),
     )
-    expect(out.thinking).toBeUndefined()
-    expect(out.reasoning_effort).toBeUndefined()
+    expect(out.thinking).toEqual({ type: 'enabled' })
+    expect(out.reasoning_effort).toBe('high')
     expect(out.max_tokens).toBe(100 + 1024)
+  })
+
+  it('uses official default effort when none given and never sends disabled to non-disableable models', () => {
+    const glmDefault = JSON.parse(fitChatBody(JSON.stringify({ model: 'glm-5.3', messages: [], stream: true })))
+    expect(glmDefault.thinking).toEqual({ type: 'enabled' })
+    expect(glmDefault.reasoning_effort).toBe('low')
+    expect(glmDefault.stream_options).toEqual({ include_usage: true })
+
+    const glmOff = JSON.parse(fitChatBody(JSON.stringify({ model: 'glm-5.3', messages: [], thinking: { type: 'disabled' } })))
+    expect(glmOff.thinking).toEqual({ type: 'enabled' })
+    expect(glmOff.reasoning_effort).toBe('low')
+
+    const glm52Off = JSON.parse(fitChatBody(JSON.stringify({ model: 'glm-5.2', messages: [], reasoning_effort: 'off' })))
+    expect(glm52Off.thinking).toEqual({ type: 'disabled' })
+    expect(glm52Off.reasoning_effort).toBeUndefined()
+  })
+
+  it('sends effort-only reasoning_effort for kimi-k3 family without thinking field', () => {
+    const out = JSON.parse(fitChatBody(JSON.stringify({ model: 'kimi-k3', messages: [], thinking: { type: 'enabled' }, reasoning_effort: 'max' })))
+    expect(out.thinking).toBeUndefined()
+    expect(out.reasoning_effort).toBe('max')
   })
 
   it('clamps temperature/top_p and adds stream_options when streaming', () => {
@@ -209,8 +233,34 @@ describe('officeace catalog mapping', () => {
     expect(models[0].contextWindow).toBe(1_000_000)
     expect(formatOfficeAceModelName('glm-5.3-flash')).toBe('GLM-5.3-Flash')
     expect(models[1].name).toBe('Kimi-K3.1-Pro-Highspeed')
-    expect(models[2].name).toBe('OpenPangu-2.1-Pro')
+    expect(models[2].name).toBe('openPangu-2.1-Pro')
     expect(models[3].name).toBe('DeepSeek-V4.1-Flash-1017')
+  })
+
+  it('aligns official context window, thinking levels and image support', () => {
+    const models = toCatalogModels([
+      { id: 'glm-5.3', context_length: null, max_input_tokens: null },
+      { id: 'glm-5.3-flash', context_length: 200_000 },
+      { id: 'glm-5.2' },
+      { id: 'deepseek-v4.1-flash-1017' },
+      { id: 'kimi-k3' },
+      { id: 'openpangu-2.1-pro' },
+      { id: 'glm-5.4', context_length: 1_048_576 },
+    ])
+    const byId = new Map(models.map(m => [m.id, m]))
+    expect(byId.get('glm-5.3')?.contextWindow).toBe(1_000_000)
+    expect(byId.get('glm-5.3')?.supportsImages).toBe(false)
+    expect(byId.get('glm-5.3')?.thinking?.strengths).toEqual(['low', 'high', 'max'])
+    expect(byId.get('glm-5.3-flash')?.contextWindow).toBe(1_000_000)
+    expect(byId.get('glm-5.3-flash')?.supportsImages).toBe(true)
+    expect(byId.get('glm-5.2')?.contextWindow).toBe(196_608)
+    expect(byId.get('glm-5.2')?.thinking?.strengths).toEqual(['off', 'high', 'max'])
+    expect(byId.get('deepseek-v4.1-flash-1017')?.supportsImages).toBe(true)
+    expect(byId.get('kimi-k3')?.supportsImages).toBe(true)
+    expect(byId.get('kimi-k3')?.thinking?.strengths).toEqual(['low', 'high', 'max'])
+    expect(byId.get('openpangu-2.1-pro')?.contextWindow).toBe(512_000)
+    expect(byId.get('openpangu-2.1-pro')?.thinking).toBeUndefined()
+    expect(byId.get('glm-5.4')?.contextWindow).toBe(1_048_576)
   })
 })
 
@@ -429,6 +479,44 @@ describe('officeace routes (isolated temp DSH_HOME)', () => {
     const csrf = fakeRes()
     await h(fakeReq('POST', '/api/officeace/enabled-models', { enabledModels: ['m1'] }, { host: '127.0.0.1:3080', origin: 'https://evil.example' }), csrf as never)
     expect(csrf.statusCode).toBe(403)
+  })
+
+  it('extra 型号勾选与自定义倍率独立保存，不与主模型 enabled 互相覆盖', async () => {
+    writeOfficeAceEnabledModels([])
+    writeOfficeAceExtraSelection(['glm-5.4'], { 'GLM-5.4': 0.49 })
+    expect(readOfficeAceModelsConfig().extraEnabled).toEqual(['glm-5.4'])
+    expect(readOfficeAceModelsConfig().extraRatios).toEqual({ 'glm-5.4': 0.49 })
+
+    // 保存主模型勾选不应清掉额外配置
+    writeOfficeAceEnabledModels(['m1'])
+    let cfg = readOfficeAceModelsConfig()
+    expect(cfg.enabled).toEqual(['m1'])
+    expect(cfg.extraEnabled).toEqual(['glm-5.4'])
+    expect(cfg.extraRatios).toEqual({ 'glm-5.4': 0.49 })
+
+    // 走路由只提交 extraEnabled 时也不改主模型 enabled
+    const deps = baseDeps({
+      extraModels: () => [
+        { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 200_000, maxTokens: 8192, supportsImages: false, ratio: 'x0.49' } as never,
+      ],
+      rates: () => ({ 'glm-5.3': 0.79 }),
+    })
+    const h = modelsSelectionHandler(deps)
+    const postRes = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/enabled-models', { extraEnabled: ['glm-5.4'], extraRatios: { 'glm-5.4': 0.5 } }), postRes as never)
+    expect(postRes.statusCode).toBe(200)
+    cfg = readOfficeAceModelsConfig()
+    expect(cfg.enabled).toEqual(['m1'])
+    expect(cfg.extraRatios).toEqual({ 'glm-5.4': 0.5 })
+    const body = JSON.parse(postRes.body)
+    expect(body.extra.choices[0]).toMatchObject({ id: 'glm-5.4', available: true, enabled: true, officialRatio: false, customRatio: 0.5 })
+    expect(body.selection.restricted).toBe(true)
+    expect(body.selection.choices.map((c: { id: string; enabled: boolean }) => [c.id, c.enabled])).toEqual([['m1', true], ['m2', false]])
+
+    // 空 body 400
+    const bad = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/enabled-models', {}), bad as never)
+    expect(bad.statusCode).toBe(400)
   })
 
   it('context-window and max-tokens overrides set and clear independently', async () => {
@@ -764,5 +852,161 @@ describe('officeace unavailable model blacklist', () => {
     expect(resetBody.ok).toBe(true)
     expect(resetBody.unavailableCount).toBe(0)
     expect(resetBody.selection.choices.length).toBe(2)
+  })
+})
+
+import { writeFileSync as writeTestFile } from 'node:fs'
+import { buildOfficeAceContextOptions, formatOfficeAceContextLabel } from '../src/officeace/context-options.ts'
+import {
+  buildOfficeAceVisionProbeBody,
+  classifyOfficeAceVisionProbe,
+  officeAceProbeCacheKey,
+  officeAceVisionProbePath,
+  resolveOfficeAceSupportsImagesFromRecords,
+} from '../src/officeace/vision-probe.ts'
+
+describe('officeace context options & vision auto-probe', () => {
+  let dir = ''
+  let prevHome: string | undefined
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'oa-vision-home-'))
+    prevHome = process.env.DSH_HOME
+    process.env.DSH_HOME = dir
+  })
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('formats context labels cleanly without 977K confusion', () => {
+    expect(formatOfficeAceContextLabel(1_000_000)).toBe('1M')
+    expect(formatOfficeAceContextLabel(600_000)).toBe('600K')
+    expect(formatOfficeAceContextLabel(300_000)).toBe('300K')
+    expect(formatOfficeAceContextLabel(196_608)).toBe('192K')
+  })
+
+  it('builds official-style context options scaled to model max window', () => {
+    const big = buildOfficeAceContextOptions(1_000_000)
+    expect(big.map(o => o.label)).toEqual(['默认', '300K', '600K', '1M'])
+    const mid = buildOfficeAceContextOptions(196_608)
+    expect(mid.map(o => o.label)).toEqual(['默认', '64K', '128K', '192K'])
+  })
+
+  it('builds a red image probe body and classifies gateway responses safely', () => {
+    const body = JSON.parse(buildOfficeAceVisionProbeBody('glm-5.3-flash'))
+    expect(body.model).toBe('glm-5.3-flash')
+    const parts = body.messages[0].content
+    expect(parts[0].image_url.url.startsWith('data:image/png;base64,')).toBe(true)
+    expect(parts[1].type).toBe('text')
+
+    expect(classifyOfficeAceVisionProbe(200, JSON.stringify({ choices: [{ message: { content: '红色' } }] }))).toBe('yes')
+    expect(classifyOfficeAceVisionProbe(200, JSON.stringify({ choices: [{ message: { content: '白色' } }] }))).toBe('no')
+    expect(classifyOfficeAceVisionProbe(400, 'ModelArts.81001: only supported type is text, image_url unsupported')).toBe('no')
+    expect(classifyOfficeAceVisionProbe(429, 'rate limit')).toBe('retry')
+    expect(classifyOfficeAceVisionProbe(503, 'upstream error')).toBe('retry')
+  })
+
+  it('prefers cached probe result for matching version and auto-invalidates on version bump', () => {
+    const records = {
+      [officeAceProbeCacheKey('glm-5.3-flash', 'v1')]: { id: 'glm-5.3-flash', version: 'v1', supportsImages: true, checkedAt: 1 },
+    }
+    expect(resolveOfficeAceSupportsImagesFromRecords(records, 'GLM-5.3-Flash', 'v1', false)).toBe(true)
+    expect(resolveOfficeAceSupportsImagesFromRecords(records, 'glm-5.3-flash', 'v2', false)).toBe(false)
+  })
+
+  it('buildOfficeAceCatalog uses measured vision cache over static fallback when present', () => {
+    const list = [{ id: 'glm-5.3', context_length: null, max_output_tokens: null, version: 'ver-9' }]
+    writeTestFile(officeAceVisionProbePath(), JSON.stringify({
+      records: {
+        'glm-5.3@ver-9': { id: 'glm-5.3', version: 'ver-9', supportsImages: true, checkedAt: Date.now() },
+      },
+    }), 'utf8')
+    const cat = buildOfficeAceCatalog(list as never, { 'glm-5.3': 0.79 }, { contextWindowOverrides: undefined } as never, {}, { now: new Date() })
+    expect(cat.find(m => m.id === 'glm-5.3')?.supportsImages).toBe(true)
+    // 版本变化后不再沿用旧缓存，回到静态兜底 false
+    const cat2 = buildOfficeAceCatalog([{ ...list[0], version: 'ver-10' }] as never, { 'glm-5.3': 0.79 }, { contextWindowOverrides: undefined } as never, {}, { now: new Date() })
+    expect(cat2.find(m => m.id === 'glm-5.3')?.supportsImages).toBe(false)
+  })
+})
+describe('officeace unknown-model thinking auto-probe & context menu rules', () => {
+  it('maps probe results into capability and strengths with sensible defaults', async () => {
+    const { buildProbedThinkingCapability } = await import('../src/officeace/vision-probe.ts')
+    const a = buildProbedThinkingCapability({ levels: ['low', 'high', 'max'], canDisable: false, effortOnly: false })
+    expect(a.capability).toMatchObject({ levels: ['low', 'high', 'max'], defaultLevel: 'low', supportsDisableReasoning: false })
+    expect(a.strengths).toEqual(['low', 'high', 'max'])
+
+    const b = buildProbedThinkingCapability({ levels: ['high', 'max'], canDisable: true, effortOnly: true })
+    expect(b.strengths).toEqual(['off', 'high', 'max'])
+    expect(b.capability?.defaultLevel).toBe('high')
+    expect(b.capability?.effortOnly).toBe(true)
+
+    expect(buildProbedThinkingCapability({ levels: [], canDisable: false, effortOnly: false })).toEqual({})
+  })
+
+  it('merges probed thinking caps into lookup and thinking normalization without overriding static official table', async () => {
+    const { setProbedOfficeAceCapabilities, officeAceModelCapability, normalizeOfficeAceChatThinking } = await import('../src/officeace/model-capabilities.ts')
+    const { officeAceThinkingStrengths } = await import('../src/officeace/model-capabilities.ts')
+    setProbedOfficeAceCapabilities({
+      'brand-new-x1': {
+        levels: ['low', 'high', 'max'],
+        defaultLevel: 'low',
+        supportsDisableReasoning: false,
+        supportsImages: false,
+      },
+      // 尝试覆盖静态已知型号必须被忽略
+      'glm-5.3': {
+        levels: ['medium'],
+        defaultLevel: 'medium',
+        supportsDisableReasoning: true,
+        supportsImages: false,
+      },
+    })
+    try {
+      expect(officeAceModelCapability('glm-5.3')?.defaultLevel).toBe('low')
+      expect(officeAceThinkingStrengths('brand-new-x1')).toEqual(['low', 'high', 'max'])
+      const catalogModel = toCatalogModels([{ id: 'Brand-New-X1', context_length: 262_144 }]).find((m) => m.id === 'Brand-New-X1')
+      expect(catalogModel?.contextWindow).toBe(262_144)
+      expect(catalogModel?.thinking?.strengths).toEqual(['low', 'high', 'max'])
+
+      // 新模型若不允许关闭思考，用户误发 off 时自动落到默认 low，不会发 thinking:disabled 触发 400
+      const bodyOff: Record<string, unknown> = { reasoning_effort: 'off' }
+      normalizeOfficeAceChatThinking('brand-new-x1', bodyOff)
+      expect(bodyOff).toEqual({ reasoning_effort: 'low', thinking: { type: 'enabled' } })
+
+      // medium 不在支持列表时映射到最近的档位
+      const bodyMid: Record<string, unknown> = { reasoning_effort: 'medium' }
+      normalizeOfficeAceChatThinking('brand-new-x1', bodyMid)
+      expect(bodyMid.reasoning_effort).toBe('low')
+      expect(bodyMid.thinking).toEqual({ type: 'enabled' })
+    } finally {
+      setProbedOfficeAceCapabilities({})
+    }
+  })
+})
+
+describe('officeace extra model context menu metadata', () => {
+  it('glm-5.4 uses gateway 1M context and extra selection payload exposes discovered/override fields', async () => {
+    const { buildOfficeAceExtraSelectionPayload } = await import('../src/officeace/routes.ts')
+    const glm54Catalog = toCatalogModels([{ id: 'glm-5.4', context_length: 1_048_576, version: 'glm-5.4' }])
+    expect(glm54Catalog[0].contextWindow).toBe(1_048_576)
+
+    const rows = buildOfficeAceExtraSelectionPayload(
+      [{
+        id: 'glm-5.4', name: 'GLM-5.4 · x0.49', contextWindow: 300_000, maxTokens: 131_072,
+        contextWindowDiscovered: 1_000_000, contextWindowKnown: true,
+      } as any],
+      ['glm-5.4'],
+      { 'glm-5.4': 0.49 },
+      {},
+      {},
+    )
+    expect(rows.choices[0]).toMatchObject({
+      id: 'glm-5.4',
+      contextWindow: 300_000,
+      contextWindowDiscovered: 1_000_000,
+      contextWindowOverride: 300_000,
+      enabled: true,
+    })
   })
 })

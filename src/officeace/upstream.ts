@@ -9,6 +9,7 @@
 import { DEFAULT_GATEWAY, USER_AGENT, type OfficeAceAccount } from './protocol.ts'
 import { signV11 } from './signer.ts'
 import { parseOfficeAceRateRules, type OfficeAceRateRule } from './rates.ts'
+import { normalizeOfficeAceChatThinking } from './model-capabilities.ts'
 
 /** 账号网关 base（以 /v2 结尾）；没记就用默认网关。 */
 export function baseUrlOf(a: OfficeAceAccount): string {
@@ -34,6 +35,8 @@ export interface GatewayModel {
   max_input_tokens?: number | null
   max_output_tokens?: number | null
   status?: string
+  /** 网关模型版本号（如 "1796050865"、"20261017"）；用于视觉探测缓存随版本失效。 */
+  version?: string
 }
 
 /** 问账号网关要模型清单（OpenAI `/models` 形状）。 */
@@ -143,9 +146,6 @@ export async function claimBonus(a: OfficeAceAccount, signal?: AbortSignal): Pro
   return controlCall(a, 'POST', '/v1/subscription/bonus/claim', '{}', signal)
 }
 
-/** glm-5.3 及其同族拒绝带 thinking 参数；这些字段要剥掉。 */
-const NO_THINKING = new Set(['glm-5.3', 'glm-5.3-test', 'glm-5.3-zx', 'glm-5-test'])
-const STRIP_WHEN_NO_THINKING = ['thinking', 'enable_thinking', 'reasoning_effort', 'stream_options']
 /** 网关把 max_tokens 当作「推理 + 回答」总预算，推理模型会全花在思考上，给一点余量。 */
 const TINY_MAX_TOKENS = 16
 const THINKING_ALLOWANCE = 1024
@@ -159,8 +159,7 @@ export function fitChatBody(body: string): string {
     return body
   }
   if (b === null || typeof b !== 'object' || !Array.isArray(b.messages)) return body
-  const model = String(b.model ?? '')
-  if (NO_THINKING.has(model)) for (const k of STRIP_WHEN_NO_THINKING) delete b[k]
+  normalizeOfficeAceChatThinking(String(b.model ?? ''), b)
   const given = Number(b.max_tokens)
   if (Number.isFinite(given) && given >= TINY_MAX_TOKENS) b.max_tokens = given + THINKING_ALLOWANCE
   if (typeof b.temperature === 'number') b.temperature = Math.min(2, Math.max(0, b.temperature))

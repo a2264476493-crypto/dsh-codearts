@@ -53,7 +53,7 @@ function toPiModel(info: CodeArtsModelInfo, baseUrl: string): Model<Api> {
     api: 'openai-completions',
     provider: OFFICEACE_PROVIDER,
     baseUrl,
-    input: ['text'] as const,
+    input: info.supportsImages === true ? (['text', 'image'] as const) : (['text'] as const),
     reasoning: thinking.reasoning,
     ...(thinking.thinkingLevelMap === undefined ? {} : { thinkingLevelMap: thinking.thinkingLevelMap }),
     cost: NO_COST,

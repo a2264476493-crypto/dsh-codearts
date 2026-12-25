@@ -23,6 +23,7 @@ import {
   AccountCardView,
   CLAIM_ALL,
   ModelChoiceRow,
+  NightDiscountBadge,
   RepoLink,
   TabPanel,
   UsageSection,
@@ -49,7 +50,28 @@ const LOGIN_STATUS_API = '/api/officeace/login-status'
 const CLAIM_API = '/api/officeace/claim'
 const ACCOUNTS_API = '/api/officeace/accounts'
 const DOCK_API = '/api/officeace/dock'
-const UNAVAILABLE_API = '/api/officeace/unavailable-models'
+
+/** 网关额外型号：不在官方费率表里，默认不放进外层模型选择器，由用户勾选。 */
+interface ExtraModelChoice {
+  id: string
+  name: string
+  ratio?: string
+  nightDiscount?: boolean
+  contextWindow: number
+  maxTokens: number
+  supportsImages: boolean
+  available: boolean
+  unavailableReason?: string
+  enabled: boolean
+  officialRatio: boolean
+  customRatio?: number
+}
+
+interface ExtraSelectionDoc {
+  enabled: string[]
+  ratios: Record<string, number>
+  choices: ExtraModelChoice[]
+}
 
 interface OfficeAceAccountRow {
   id: string
@@ -186,9 +208,13 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   const [testingId, setTestingId] = useState<string | null>(null)
   const [auditingModels, setAuditingModels] = useState(false)
   const [auditMsg, setAuditMsg] = useState<string | null>(null)
-  const [unavailableCount, setUnavailableCount] = useState(0)
-  const [restoringModels, setRestoringModels] = useState(false)
   const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>(() => ({ ...oaLastTestResults }))
+  const [extraDoc, setExtraDoc] = useState<ExtraSelectionDoc | null>(null)
+  const [extraOpen, setExtraOpen] = useState(false)
+  const [extraDraft, setExtraDraft] = useState<string[]>([])
+  const [extraRatioDraft, setExtraRatioDraft] = useState<Record<string, string>>({})
+  const [savingExtra, setSavingExtra] = useState(false)
+  const [auditingExtra, setAuditingExtra] = useState(false)
 
   const [claimingId, setClaimingId] = useState<string | null>(null)
   const [claimResults, setClaimResults] = useState<Record<string, string>>({})
@@ -233,12 +259,23 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     }
   }, [accountMenuFor])
 
+  const applyExtraDoc = useCallback((extra: ExtraSelectionDoc | undefined): void => {
+    if (extra === undefined || !Array.isArray(extra.choices)) return
+    setExtraDoc(extra)
+    setExtraDraft(extra.choices.filter(c => c.enabled).map(c => c.id))
+    const ratioMap: Record<string, string> = {}
+    for (const [k, v] of Object.entries(extra.ratios ?? {})) {
+      if (typeof v === 'number' && Number.isFinite(v)) ratioMap[k] = String(v)
+    }
+    setExtraRatioDraft(ratioMap)
+  }, [])
+
   const loadSelection = useCallback(async (): Promise<void> => {
     try {
       const res = await fetch(ENABLED_MODELS_API, { headers: { Accept: 'application/json' } })
       if (!res.ok) return
-      const data = (await res.json()) as ModelSelectionDoc & { selection?: ModelSelectionDoc['selection']; unavailableCount?: number }
-      if (typeof data.unavailableCount === 'number') setUnavailableCount(data.unavailableCount)
+      const data = (await res.json()) as ModelSelectionDoc & { selection?: ModelSelectionDoc['selection']; extra?: ExtraSelectionDoc }
+      applyExtraDoc(data.extra)
       const sel = data.selection
       if (sel !== undefined && Array.isArray(sel.choices)) {
         setSelection(sel)
@@ -248,7 +285,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     } catch {
       /* 模型清单暂时读不到不影响账号页 */
     }
-  }, [])
+  }, [applyExtraDoc])
 
   const refresh = useCallback(async (force = false): Promise<void> => {
     try {
@@ -509,9 +546,9 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     setRefreshMsg(null)
     try {
       const res = await postJson(REFRESH_MODELS_API, {})
-      const data = (await res.json().catch(() => ({}))) as { selection?: ModelSelectionDoc['selection']; models?: number; message?: string; error?: string; unavailableCount?: number }
+      const data = (await res.json().catch(() => ({}))) as { selection?: ModelSelectionDoc['selection']; models?: number; message?: string; error?: string; extra?: ExtraSelectionDoc }
       if (!res.ok) throw new Error(data.message ?? data.error ?? `HTTP ${res.status}`)
-      if (typeof data.unavailableCount === 'number') setUnavailableCount(data.unavailableCount)
+      applyExtraDoc(data.extra)
       if (data.selection !== undefined) {
         setSelection(data.selection)
         setDraft(data.selection.choices.filter(c => c.enabled).map(c => c.id))
@@ -604,6 +641,58 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     }
   }
 
+  function setExtraEnabled(id: string, on: boolean): void {
+    setExtraDraft(current => (on ? (current.includes(id) ? current : [...current, id]) : current.filter(e => e !== id)))
+  }
+
+  async function saveExtra(): Promise<void> {
+    setSavingExtra(true)
+    setModelError(null)
+    try {
+      const ratios: Record<string, number> = {}
+      for (const [k, raw] of Object.entries(extraRatioDraft)) {
+        const num = Number(raw)
+        if (raw.trim() !== '' && Number.isFinite(num) && num > 0 && num <= 100) ratios[k] = num
+      }
+      // 只提交当前候选里的勾选，避免把已下架旧 id 留在配置里。
+      const candidateSet = new Set((extraDoc?.choices ?? []).map(c => c.id))
+      const payloadIds = extraDraft.filter(id => candidateSet.has(id))
+      const res = await postJson(ENABLED_MODELS_API, { extraEnabled: payloadIds, extraRatios: ratios })
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; selection?: ModelSelectionDoc['selection']; extra?: ExtraSelectionDoc }
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`)
+      if (data.selection !== undefined) {
+        setSelection(data.selection)
+        setDraft(data.selection.choices.filter(c => c.enabled).map(c => c.id))
+        setSavedModels(true)
+      }
+      applyExtraDoc(data.extra)
+      void refresh(false)
+    } catch (error) {
+      setModelError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingExtra(false)
+    }
+  }
+
+  async function testExtraModel(id: string): Promise<void> {
+    // testModel 写入后端不可用黑名单；随后重新拉 selection，让「不可用」标签立即反映结果。
+    await testModel(id)
+    await loadSelection()
+  }
+
+  async function auditExtra(): Promise<void> {
+    if (extraDoc === null || auditingExtra) return
+    setAuditingExtra(true)
+    try {
+      for (const c of extraDoc.choices) {
+        await testModel(c.id)
+        await loadSelection()
+      }
+    } finally {
+      setAuditingExtra(false)
+    }
+  }
+
   function recordTest(id: string, result: ModelTestResult): void {
     oaLastTestResults[id] = result
     setTestResults(current => ({ ...current, [id]: result }))
@@ -663,35 +752,6 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     } finally {
       setTestingId(null)
       setAuditingModels(false)
-    }
-  }
-
-  async function restoreUnavailableModels(): Promise<void> {
-    if (restoringModels) return
-    setRestoringModels(true)
-    setModelError(null)
-    try {
-      const res = await postJson(UNAVAILABLE_API, { action: 'reset' })
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean
-        message?: string
-        error?: string
-        selection?: ModelSelectionDoc['selection']
-        unavailableCount?: number
-      }
-      if (!res.ok || !data.ok) throw new Error(data.message ?? data.error ?? `HTTP ${res.status}`)
-      if (data.selection !== undefined) {
-        setSelection(data.selection)
-        setDraft(data.selection.choices.filter(c => c.enabled).map(c => c.id))
-        setSavedModels(true)
-      }
-      setUnavailableCount(typeof data.unavailableCount === 'number' ? data.unavailableCount : 0)
-      setRefreshMsg(t('oaRestoreDone'))
-      void refresh(false)
-    } catch (error) {
-      setModelError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setRestoringModels(false)
     }
   }
 
@@ -1046,14 +1106,6 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                         : t('optionalModelsAllHint')}
                   </p>
                   <p className={styles.hint}>{t('oaAuditHint')}</p>
-                  {unavailableCount > 0 && (
-                    <p className={styles.hint} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                      <span>{t('oaHiddenUnavailable', { n: unavailableCount })}</span>
-                      <Button variant="outline" size="sm" disabled={restoringModels || auditingModels || refreshing} onClick={() => void restoreUnavailableModels()}>
-                        {restoringModels ? t('refreshing') : t('oaRestoreUnavailable')}
-                      </Button>
-                    </p>
-                  )}
                   {refreshMsg !== null && <p className={styles.hint}>{refreshMsg}</p>}
                   {auditMsg !== null && <p className={styles.hint}>{auditMsg}</p>}
                   <div className={styles.modelChoices}>
@@ -1096,6 +1148,111 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                       />
                     ))}
                   </div>
+                  {extraDoc !== null && extraDoc.choices.length > 0 && (
+                    <>
+                      <div className={styles.groupHead}>
+                        <span className={styles.groupLabel}>{t('oaExtraTitle')}</span>
+                        <span className={styles.hint} style={{ margin: 0 }}>
+                          {t('oaExtraCount', { n: extraDraft.length, total: extraDoc.choices.length })}
+                        </span>
+                        <span style={{ marginLeft: 'auto' }}>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            aria-expanded={extraOpen}
+                            onClick={() => setExtraOpen(v => !v)}
+                          >
+                            {extraOpen ? t('oaExtraCollapse') : t('oaExtraExpand')}
+                          </Button>
+                        </span>
+                      </div>
+                      {extraOpen && (
+                        <div className={styles.section} style={{ marginTop: 8 }}>
+                          <p className={styles.hint}>{t('oaExtraHint')}</p>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={auditingExtra || testingId !== null}
+                              onClick={() => void auditExtra()}
+                            >
+                              {auditingExtra ? t('oaAuditRunning') : t('oaAuditModels')}
+                            </Button>
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              disabled={savingExtra || !selection.writable}
+                              onClick={() => void saveExtra()}
+                            >
+                              {savingExtra ? t('saving') : t('saveModels')}
+                            </Button>
+                          </div>
+                          <div className={styles.modelChoices}>
+                            {extraDoc.choices.map((c) => {
+                              const result = testResults[c.id]
+                              return (
+                                <div className={styles.choiceRow} key={c.id}>
+                                  <Checkbox
+                                    className={`${styles.check} ${styles.modelCheck}`}
+                                    checked={extraDraft.includes(c.id)}
+                                    disabled={!c.available || !selection.writable || savingExtra}
+                                    onChange={(on: boolean) => setExtraEnabled(c.id, on)}
+                                    label={c.name}
+                                  />
+                                  {c.officialRatio && c.ratio !== undefined ? (
+                                    <span className={styles.modelMeta} style={{ gridColumn: 2 }}>
+                                      {c.nightDiscount === true && <NightDiscountBadge />}
+                                      {c.ratio}
+                                    </span>
+                                  ) : (
+                                    <input
+                                      type="number"
+                                      className={styles.windowInput}
+                                      style={{ gridColumn: 2, width: 64, flex: 'none' }}
+                                      min="0.01"
+                                      max="100"
+                                      step="0.01"
+                                      inputMode="decimal"
+                                      title={t('oaExtraCustomRatioTitle')}
+                                      aria-label={`${c.name} ${t('oaExtraCustomRatioTitle')}`}
+                                      placeholder={t('oaExtraCustomRatioPlaceholder')}
+                                      value={extraRatioDraft[c.id.trim().toLowerCase()] ?? ''}
+                                      disabled={!selection.writable || savingExtra}
+                                      onChange={(e) => {
+                                        const val = e.currentTarget.value
+                                        const key = c.id.trim().toLowerCase()
+                                        setExtraRatioDraft(cur => ({ ...cur, [key]: val }))
+                                      }}
+                                    />
+                                  )}
+                                  <span className={styles.choiceTail}>
+                                    {!c.available && (
+                                      <span title={c.unavailableReason ?? t('oaExtraStatusUnavailable')}>
+                                        <Tag tone="warning">{t('oaExtraStatusUnavailable')}</Tag>
+                                      </span>
+                                    )}
+                                    {result !== undefined && (
+                                      <span title={result.ms === undefined ? result.message : `${result.message}（${result.ms} ms）`}>
+                                        <Tag tone={result.ok ? 'success' : 'warning'}>{result.ok ? t('testOk') : t('testFailed')}</Tag>
+                                      </span>
+                                    )}
+                                    <Button
+                                      variant="outline"
+                                      size="sm"
+                                      disabled={testingId !== null || auditingExtra}
+                                      onClick={() => void testExtraModel(c.id)}
+                                    >
+                                      {testingId === c.id ? t('testingModel') : t('testModel')}
+                                    </Button>
+                                  </span>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
                   {modelError !== null && <p className={styles.error}>{modelError}</p>}
                   {windowError !== null && <p className={styles.error}>{windowError}</p>}
                 </div>

@@ -142,18 +142,69 @@ export function removeOfficeAceAccount(id: string): boolean {
   return true
 }
 
-/** 已启用模型白名单；undefined/空 = 全部启用（与码道 enabledModels 语义一致）。 */
-export function readOfficeAceEnabledModels(): string[] | undefined {
+interface OfficeAceModelsFile {
+  enabled?: unknown
+  extraEnabled?: unknown
+  extraRatios?: unknown
+  [key: string]: unknown
+}
+
+export interface OfficeAceModelsConfig {
+  /** 官方费率主模型启用名单；undefined/空 = 全部启用（与码道 enabledModels 语义一致）。 */
+  enabled: string[] | undefined
+  /** 用户勾选出现在外层模型选择器中的「网关额外型号」id 列表，默认空（不显示额外型号）。 */
+  extraEnabled: string[]
+  /** 额外型号的用户自定义倍率（小写 id -> 系数）；仅在该型号没有官方费率时兜底，官方一旦公布立即让位。 */
+  extraRatios: Record<string, number>
+}
+
+function readModelsFile(): OfficeAceModelsFile {
   try {
-    const parsed = JSON.parse(readFileSync(officeAceModelsPath(), 'utf8')) as { enabled?: unknown }
-    return Array.isArray(parsed?.enabled) ? (parsed.enabled.filter((x) => typeof x === 'string') as string[]) : undefined
+    const parsed = JSON.parse(readFileSync(officeAceModelsPath(), 'utf8')) as unknown
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as OfficeAceModelsFile) : {}
   } catch {
-    return undefined
+    return {}
   }
 }
 
+function writeModelsFile(next: OfficeAceModelsFile): void {
+  writeFileSync(officeAceModelsPath(), JSON.stringify(next, null, 2), { mode: 0o600 })
+}
+
+function sanitizeExtraRatios(raw: unknown): Record<string, number> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim().toLowerCase()
+    const num = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN
+    if (key !== '' && Number.isFinite(num) && num > 0 && num <= 100) out[key] = num
+  }
+  return out
+}
+
+/** 已启用主模型白名单；undefined/空 = 全部启用（与码道 enabledModels 语义一致）。 */
+export function readOfficeAceEnabledModels(): string[] | undefined {
+  return readOfficeAceModelsConfig().enabled
+}
+
 export function writeOfficeAceEnabledModels(ids: string[]): void {
-  writeFileSync(officeAceModelsPath(), JSON.stringify({ enabled: ids }, null, 2), { mode: 0o600 })
+  // 合并写入，保留 extraEnabled / extraRatios，避免保存主模型勾选时冲掉额外型号设置。
+  writeModelsFile({ ...readModelsFile(), enabled: ids })
+}
+
+export function readOfficeAceModelsConfig(): OfficeAceModelsConfig {
+  const raw = readModelsFile()
+  return {
+    enabled: Array.isArray(raw.enabled) ? (raw.enabled.filter((x) => typeof x === 'string') as string[]) : undefined,
+    extraEnabled: Array.isArray(raw.extraEnabled) ? (raw.extraEnabled.filter((x): x is string => typeof x === 'string') as string[]) : [],
+    extraRatios: sanitizeExtraRatios(raw.extraRatios),
+  }
+}
+
+/** 写入额外型号的勾选状态与自定义倍率；保留主模型 `enabled` 不变。 */
+export function writeOfficeAceExtraSelection(extraEnabled: readonly string[], extraRatios: Record<string, number>): void {
+  const cleanIds = Array.from(new Set(extraEnabled.map((x) => x.trim()).filter(Boolean)))
+  writeModelsFile({ ...readModelsFile(), extraEnabled: cleanIds, extraRatios: sanitizeExtraRatios(extraRatios) })
 }
 
 export function officeAceUnavailablePath(): string {
@@ -210,6 +261,16 @@ export function forgetOfficeAceUnavailable(id: string): void {
   const map = readOfficeAceUnavailable()
   if (!(key in map)) return
   delete map[key]
+  writeOfficeAceUnavailable(map)
+}
+
+/** 刷新黑名单条目的复测时间戳（后台自动复测失败后续约，下一轮换别的型号）。 */
+export function touchOfficeAceUnavailable(id: string): void {
+  const key = id.trim().toLowerCase()
+  const map = readOfficeAceUnavailable()
+  const entry = map[key]
+  if (entry === undefined) return
+  map[key] = { ...entry, at: Date.now() }
   writeOfficeAceUnavailable(map)
 }
 
@@ -326,16 +387,27 @@ export function writeOfficeAceSettings(patch: OfficeAceSettings): OfficeAceSetti
   return readOfficeAceSettings()
 }
 
+function normalizeOverrideKeys(map: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(map)) {
+    const key = k.trim().toLowerCase()
+    if (key !== '') out[key] = v
+  }
+  return out
+}
+
 export function setOfficeAceContextWindowOverride(modelId: string, window: number | null): OfficeAceSettings {
-  const map: Record<string, number> = { ...(readOfficeAceSettings().contextWindowOverrides ?? {}) }
-  if (window === null) delete map[modelId]
-  else map[modelId] = Math.floor(window)
+  const key = modelId.trim().toLowerCase()
+  const map: Record<string, number> = normalizeOverrideKeys({ ...(readOfficeAceSettings().contextWindowOverrides ?? {}) })
+  if (window === null) delete map[key]
+  else map[key] = Math.floor(window)
   return writeOfficeAceSettings({ contextWindowOverrides: map })
 }
 
 export function setOfficeAceMaxTokensOverride(modelId: string, tokens: number | null): OfficeAceSettings {
-  const map: Record<string, number> = { ...(readOfficeAceSettings().maxTokensOverrides ?? {}) }
-  if (tokens === null) delete map[modelId]
-  else map[modelId] = Math.floor(tokens)
+  const key = modelId.trim().toLowerCase()
+  const map: Record<string, number> = normalizeOverrideKeys({ ...(readOfficeAceSettings().maxTokensOverrides ?? {}) })
+  if (tokens === null) delete map[key]
+  else map[key] = Math.floor(tokens)
   return writeOfficeAceSettings({ maxTokensOverrides: map })
 }

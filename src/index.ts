@@ -58,7 +58,7 @@ import { probePiAiCompat } from './pi-ai-compat.ts'
 import { createCodeArtsShim, recentRequestShapes, recentUsageShapes } from './shim.ts'
 import { registerOfficeAce, type OfficeAceRegisterContext } from './officeace/register.ts'
 import { registerOfficeAceRoutes, type OfficeAceRouteContext } from './officeace/routes.ts'
-import { hasOfficeAceAccount, readOfficeAceEnabledModels, writeOfficeAceEnabledModels } from './officeace/store.ts'
+import { hasOfficeAceAccount, readOfficeAceEnabledModels, writeOfficeAceEnabledModels, writeOfficeAceExtraSelection } from './officeace/store.ts'
 import { registerCodeArtsStatusRoute, runInteractiveLogin, summarizeClaims } from './web-status.ts'
 import type {
   CodeArtsAccountCredits,
@@ -1314,6 +1314,8 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
           ctx.inject(['webServer'], webCtx =>
             registerOfficeAceRoutes(webCtx as unknown as OfficeAceRouteContext, {
               models: () => oaHandle.catalog.current(),
+              mainModels: oaHandle.mainCatalog,
+              extraModels: oaHandle.extraCatalog,
               refreshModels: oaHandle.refreshModels,
               refreshLocal: oaHandle.refreshLocal,
               rates: oaHandle.rates,
@@ -1325,6 +1327,9 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
                 } catch {
                   /* 老宿主无此事件时忽略 */
                 }
+              },
+              setExtraSelection: (ids: string[], ratios: Record<string, number>) => {
+                writeOfficeAceExtraSelection(ids, ratios)
               },
               creditsCache: oaHandle.creditsCache,
               logger: ctx.logger,

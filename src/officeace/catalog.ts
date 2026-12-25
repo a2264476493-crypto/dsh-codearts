@@ -1,11 +1,12 @@
 /**
  * 把账号网关 `/models` 返回映射成 DSH 的 `CodeArtsModelInfo`（复用码道的目录类型，
- * 这样 adapter/shim 的目录逻辑可共用）。OfficeAce 均为纯文本模型。
+ * 这样 adapter/shim 的目录逻辑可共用）。上下文上限、思考档位与视觉能力对齐官方客户端能力表。
  *
  * @module dsh-codearts/officeace/catalog
  */
 
 import type { CodeArtsModelInfo } from '../catalog.ts'
+import { officeAceModelCapability, officeAceThinkingStrengths } from './model-capabilities.ts'
 import type { GatewayModel } from './upstream.ts'
 
 const DEFAULT_CONTEXT = 131_072
@@ -15,7 +16,7 @@ const BRAND_TOKENS: Record<string, string> = {
   glm: 'GLM',
   deepseek: 'DeepSeek',
   kimi: 'Kimi',
-  openpangu: 'OpenPangu',
+  openpangu: 'openPangu',
   minimax: 'MiniMax',
   qwen: 'Qwen',
 }
@@ -37,14 +38,18 @@ export function toCatalogModels(list: readonly GatewayModel[]): CodeArtsModelInf
   const byLowerId = new Map<string, CodeArtsModelInfo>()
   for (const m of list) {
     if (m.status !== undefined && m.status !== 'active') continue
-    const context = Number(m.max_input_tokens ?? m.context_length ?? 0) || DEFAULT_CONTEXT
-    const maxTokens = Number(m.max_output_tokens ?? 0) || DEFAULT_MAX_OUTPUT
+    const cap = officeAceModelCapability(m.id)
+    const gwContext = Number(m.max_input_tokens ?? m.context_length ?? 0) || 0
+    const context = cap?.contextLength ?? (gwContext || DEFAULT_CONTEXT)
+    const maxTokens = Number(m.max_output_tokens ?? 0) || cap?.maxOutputTokens || DEFAULT_MAX_OUTPUT
+    const strengths = officeAceThinkingStrengths(m.id)
     const item: CodeArtsModelInfo = {
       id: m.id,
       name: formatOfficeAceModelName(m.id, m.name),
       contextWindow: context,
       maxTokens,
-      supportsImages: false,
+      supportsImages: cap?.supportsImages === true,
+      ...(strengths !== undefined ? { thinking: { strengths, ...(cap?.defaultLevel ? { default: cap.defaultLevel } : {}) } } : {}),
     }
     const key = m.id.toLowerCase()
     const prev = byLowerId.get(key)
@@ -55,105 +60,78 @@ export function toCatalogModels(list: readonly GatewayModel[]): CodeArtsModelInf
 }
 
 /**
- * 官方果办「预置模型」白名单（`$t`）及其标准展示名映射（`fo`）。
- * 网关 `/models` 会下发大量内部渠道/实验型号（如 `glm-5.4`、`deepseek-v4.1-flash-0930`、`*-router`），
- * 官方软件只展示这份白名单与网关 `/models` 实际返回的交集。
+ * 不在官方费率表里、但出现在网关 `/models` 中的内部路由别名（`*-router`），不属于真实可直调型号。
  */
-const OFFICEACE_PRESET_NAMES: Readonly<Record<string, string>> = {
-  'glm-5': 'GLM-5',
-  'glm-5.2': 'GLM-5.2',
-  'glm-5.3': 'GLM-5.3',
-  'glm-5.3-flash': 'GLM-5.3-Flash',
-  'deepseek-v4-flash-0731': 'DeepSeek-V4-Flash-0731',
-  'deepseek-v4.1-flash': 'DeepSeek-V4.1-Flash',
-  'deepseek-v4.1-flash-1017': 'DeepSeek-V4.1-Flash-1017',
-  'kimi-k3': 'Kimi-K3',
-  'kimi-k3.1-pro-highspeed': 'Kimi-K3.1-Pro-Highspeed',
-  'openpangu-2.1-pro': 'openPangu-2.1-Pro',
+export function isOfficeAceExtraNoise(id: string): boolean {
+  return /(?:^|-)router(?:$|-)/i.test(id)
 }
 
-const PRESET_DISPLAY_SET = new Set<string>(Object.values(OFFICEACE_PRESET_NAMES))
-const PRESET_UPPER_IDS = new Set<string>(Object.keys(OFFICEACE_PRESET_NAMES).map((k) => k.toUpperCase()))
-/** 别名归一（官方 `Ao`）。 */
-const PRESET_ID_ALIASES: Readonly<Record<string, string>> = {
-  'deepseek-v4-flash': 'deepseek-v4-flash-0731',
-}
-/** 官方 `uo` 锚点插入顺序。 */
-const PRESET_ORDER_AFTER: ReadonlyArray<readonly [string, readonly string[]]> = [
-  ['GLM-5.3', ['GLM-5.2']],
-  ['GLM-5.2', ['GLM-5.3-Flash', 'Kimi-K3', 'Kimi-K3.1-Pro-Highspeed']],
-]
-/** 官方 `po` 置尾型号顺序（官方 `Bt`）。 */
-const PRESET_TAIL_NAMES = ['DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1017', 'openPangu-2.1-Pro'] as const
-
-function stripWhitelistedZx(id: string): string {
-  const t = id.trim()
-  if (t.toLowerCase().endsWith('-zx') && PRESET_UPPER_IDS.has(t.slice(0, -3).toUpperCase())) {
-    return t.slice(0, -3)
+/** 归一化网关 id：`-zx` 渠道后缀在去掉后缀后有官方倍率时归一；历史别名 `deepseek-v4-flash` 指向官方 `0731`。 */
+function resolveOfficeAceModelId(rawId: string, rateSet: ReadonlySet<string>): { id: string; isZx: boolean } {
+  const t = rawId.trim()
+  const lower = t.toLowerCase()
+  if (lower.endsWith('-zx') && rateSet.has(lower.slice(0, -3))) {
+    return { id: t.slice(0, -3), isZx: true }
   }
-  return t
-}
-
-function orderPresetModels(models: Array<{ displayName: string; id: string }>): void {
-  for (const [anchor, followers] of PRESET_ORDER_AFTER) {
-    const picked: Array<{ displayName: string; id: string }> = []
-    for (const name of followers) {
-      for (const m of models) {
-        if (m.displayName === name && !picked.includes(m)) picked.push(m)
-      }
-    }
-    if (picked.length === 0) continue
-    const chosen = new Set(picked)
-    const rest = models.filter((m) => !chosen.has(m))
-    const anchorIdx = rest.findIndex((m) => m.displayName === anchor)
-    if (anchorIdx < 0) continue
-    rest.splice(anchorIdx + 1, 0, ...picked)
-    models.splice(0, models.length, ...rest)
+  if (lower === 'deepseek-v4-flash' && rateSet.has('deepseek-v4-flash-0731')) {
+    return { id: 'deepseek-v4-flash-0731', isZx: false }
   }
-  const tail: Array<{ displayName: string; id: string }> = []
-  for (const name of PRESET_TAIL_NAMES) {
-    for (const m of models) {
-      if (m.displayName === name && !tail.includes(m)) tail.push(m)
-    }
-  }
-  if (tail.length === 0) return
-  const chosen = new Set(tail)
-  const rest = models.filter((m) => !chosen.has(m))
-  models.splice(0, models.length, ...rest, ...tail)
+  return { id: t, isZx: false }
 }
 
 /**
- * 把网关 `/models` 列表收敛为官方果办预置模型列表（白名单 + `-zx` 归一 + 别名映射 +
- * 官方展示名 + 官方排序 + 按网关 id 去重，非 `-zx` 优先）。返回项的 `name` 即官方展示名，
- * `id` 为可直接发给上游聊天的网关 model id。
+ * 主模型池与额外候选池划分（不写死型号白名单）：
+ *  - `main` = 同时出现在官方费率表 `model-token-rates` 和网关 `/models` 里的型号（官方后端一上架新预置自动跟进）。
+ *  - `extra` = 网关 `/models` 下发、但不在官方费率表里的型号（剔除 `*-router` 内部路由），供用户在设置卡片里自行挑选。
+ *
+ * 两组内部都按小写 id 去重（`-zx` 与非 `-zx` 同时存在时优先非 `-zx`），`id` 保留可直接用于对话的网关 id。
  */
-export function toOfficeAcePresetModels(list: readonly GatewayModel[]): GatewayModel[] {
-  const byId = new Map<string, GatewayModel & { isZx: boolean }>()
+export function partitionOfficeAceModels(
+  list: readonly GatewayModel[],
+  rateCost: Readonly<Record<string, number>>,
+): { main: GatewayModel[]; extra: GatewayModel[] } {
+  const rateRank = new Map<string, number>()
+  let rank = 0
+  for (const [key, val] of Object.entries(rateCost)) {
+    if (!Number.isFinite(val)) continue
+    const k = key.trim().toLowerCase()
+    if (k !== '' && !rateRank.has(k)) rateRank.set(k, rank++)
+  }
+  const rateSet = new Set(rateRank.keys())
+
+  type Item = { model: GatewayModel; isZx: boolean; preferLowerId: boolean }
+  const mainMap = new Map<string, Item>()
+  const extraMap = new Map<string, Item>()
+
   for (const m of list) {
     if (m.status !== undefined && m.status !== 'active') continue
     const rawId = typeof m.id === 'string' ? m.id.trim() : ''
     if (rawId === '') continue
-    const isZx = rawId.toLowerCase().endsWith('-zx')
-    const stripped = stripWhitelistedZx(rawId)
-    const aliasKey = stripped.toLowerCase().replace(/_/g, '-')
-    const id = PRESET_ID_ALIASES[aliasKey] ?? stripped
-    const displayName =
-      OFFICEACE_PRESET_NAMES[id.toLowerCase()] ??
-      (typeof m.name === 'string' && m.name.trim() !== '' ? m.name.trim() : id)
-    if (!PRESET_DISPLAY_SET.has(displayName)) continue
-    const item: GatewayModel & { isZx: boolean } = { ...m, id, name: displayName, isZx }
-    const prev = byId.get(id)
-    if (prev === undefined || (prev.isZx && !isZx)) byId.set(id, item)
+    const { id, isZx } = resolveOfficeAceModelId(rawId, rateSet)
+    const key = id.toLowerCase()
+    const isMain = rateSet.has(key)
+    if (!isMain && isOfficeAceExtraNoise(id)) continue
+    const ctx = Number(m.max_input_tokens ?? m.context_length ?? 0) || 0
+    const cand: Item = { model: { ...m, id }, isZx, preferLowerId: rawId === key }
+    const map = isMain ? mainMap : extraMap
+    const prev = map.get(key)
+    if (prev === undefined) {
+      map.set(key, cand)
+      continue
+    }
+    const prevCtx = Number(prev.model.max_input_tokens ?? prev.model.context_length ?? 0) || 0
+    if ((prev.isZx && !isZx) || (prev.isZx === isZx && prev.preferLowerId === cand.preferLowerId && ctx > prevCtx) || (prev.isZx === isZx && !prev.preferLowerId && cand.preferLowerId)) {
+      map.set(key, cand)
+    }
   }
-  const orderItems: Array<{ displayName: string; id: string }> = Array.from(byId.values()).map((m) => ({
-    displayName: String(m.name),
-    id: m.id,
-  }))
-  orderPresetModels(orderItems)
-  return orderItems.map((entry) => {
-    const item = byId.get(entry.id)!
-    const copy: Partial<GatewayModel & { isZx: boolean }> = { ...item }
-    delete copy.isZx
-    return copy as GatewayModel
+
+  const main = Array.from(mainMap.values()).map((x) => x.model)
+  main.sort((a, b) => {
+    const ra = rateRank.get(a.id.toLowerCase()) ?? Number.MAX_SAFE_INTEGER
+    const rb = rateRank.get(b.id.toLowerCase()) ?? Number.MAX_SAFE_INTEGER
+    return ra !== rb ? ra - rb : a.id.localeCompare(b.id)
   })
+  const extra = Array.from(extraMap.values()).map((x) => x.model)
+  extra.sort((a, b) => a.id.toLowerCase().localeCompare(b.id.toLowerCase()))
+  return { main, extra }
 }

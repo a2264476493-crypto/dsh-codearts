@@ -34,6 +34,7 @@ import {
   readOfficeAceAccounts,
   readOfficeAceAutoclaim,
   readOfficeAceEnabledModels,
+  readOfficeAceModelsConfig,
   readOfficeAceSettings,
   readOfficeAceUnavailable,
   removeOfficeAceAccount,
@@ -44,9 +45,11 @@ import {
   updateOfficeAceAccountMeta,
   writeOfficeAceAccount,
   writeOfficeAceEnabledModels,
+  writeOfficeAceExtraSelection,
   writeOfficeAceSettings,
 } from './store.ts'
 import { chatFetch } from './upstream.ts'
+import { probeOfficeAceVisionOnce } from './vision-probe.ts'
 import { officeAceUsageSnapshot, officeAceUsageTracker } from './usage.ts'
 
 export const OFFICEACE_STATUS_PATH = '/api/officeace/status'
@@ -67,7 +70,13 @@ export const OFFICEACE_USAGE_PATH = '/api/officeace/usage'
 export const OFFICEACE_UNAVAILABLE_MODELS_PATH = '/api/officeace/unavailable-models'
 
 export interface OfficeAceRoutesDeps {
+  /** 外层目录（主模型 + 已启用额外型号）；兼容旧调用方。 */
   models?: () => readonly CodeArtsModelInfo[]
+  /** 官方费率表主模型目录（不传时回退到 `models`）。 */
+  mainModels?: () => readonly CodeArtsModelInfo[]
+  /** 网关额外型号候选目录（含不在黑名单和黑名单内全部候选，倍率已按官方优先/自定义兜底算好）。 */
+  extraModels?: () => readonly CodeArtsModelInfo[]
+  setExtraSelection?: (ids: string[], ratios: Record<string, number>) => void
   refreshModels?: () => Promise<void>
   /** 本地立即应用目录覆盖（不重新拉上游）。 */
   refreshLocal?: () => void
@@ -187,9 +196,11 @@ export function isOfficeAceModelUnavailable(status: number, message: string): bo
 function choiceList(deps: OfficeAceRoutesDeps): CodeArtsModelChoice[] {
   const rates = deps.rates?.() ?? {}
   const s = readOfficeAceSettings()
-  const ctxOverrides = s.contextWindowOverrides ?? {}
-  const maxOverrides = s.maxTokensOverrides ?? {}
-  return (deps.models?.() ?? []).map((m) => {
+  const ctxOverrides: Record<string, number> = {}
+  for (const [k, v] of Object.entries(s.contextWindowOverrides ?? {})) ctxOverrides[k.trim().toLowerCase()] = v
+  const maxOverrides: Record<string, number> = {}
+  for (const [k, v] of Object.entries(s.maxTokensOverrides ?? {})) maxOverrides[k.trim().toLowerCase()] = v
+  return (deps.mainModels?.() ?? deps.models?.() ?? []).map((m) => {
     // 卡片里已用 nightDiscount 画 SVG 折扣标，剥掉目录名里给纯文字下拉准备的 🌿 与倍率尾巴。
     const cleanName = (stripModelSuffixes(m.name || m.id) || m.id).replace(/\s*🌿\s*$/, '').trim()
     const r = rates[m.id]
@@ -197,8 +208,8 @@ function choiceList(deps: OfficeAceRoutesDeps): CodeArtsModelChoice[] {
     const ratioText = m.ratio ?? fromRate
     const ctxDiscovered = m.contextWindowDiscovered ?? m.contextWindow
     const maxDiscovered = m.maxTokensDiscovered ?? m.maxTokens
-    const ctxOv = ctxOverrides[m.id]
-    const maxOv = maxOverrides[m.id]
+    const ctxOv = ctxOverrides[m.id.toLowerCase()]
+    const maxOv = maxOverrides[m.id.toLowerCase()]
     return {
       id: m.id,
       name: cleanName,
@@ -220,7 +231,95 @@ function selectionOfDeps(deps: OfficeAceRoutesDeps, enabled: readonly string[] |
   const enabledFn = deps.enabledModels ?? readOfficeAceEnabledModels
   const actualEnabled = enabled ?? enabledFn()
   const setEnabled = deps.setEnabledModels ?? writeOfficeAceEnabledModels
-  return selectionOf(choiceList(deps), actualEnabled, setEnabled !== undefined)
+  const fullChoices = choiceList(deps)
+  const sel = selectionOf(fullChoices, actualEnabled, setEnabled !== undefined)
+  // 共享 selectionOf 会按固定字段重建 choice 对象（丢弃 nightDiscount）；这里在果办侧补回，不动码道共享函数。
+  const leafIds = new Set(fullChoices.filter((c) => c.nightDiscount === true).map((c) => c.id))
+  return { ...sel, choices: sel.choices.map((c) => (leafIds.has(c.id) ? { ...c, nightDiscount: true } : c)) }
+}
+
+export interface OfficeAceExtraChoiceRow {
+  id: string
+  name: string
+  ratio?: string
+  nightDiscount?: boolean
+  contextWindow: number
+  contextWindowDiscovered?: number
+  contextWindowOverride?: number
+  maxTokens: number
+  supportsImages: boolean
+  /** 是否在不可用黑名单之外（false 表示实测无权限/模型不存在，禁止勾选）。 */
+  available: boolean
+  unavailableReason?: string
+  /** 当前是否被用户勾选出现在外层模型选择器。 */
+  enabled: boolean
+  /** 当前倍率是否来自官方费率表（true 时官方值生效并覆盖任何自定义倍率）。 */
+  officialRatio: boolean
+  customRatio?: number
+}
+
+function sanitizeOfficeAceExtraRatios(raw: unknown): Record<string, number> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim().toLowerCase()
+    const num = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN
+    if (key !== '' && Number.isFinite(num) && num > 0 && num <= 100) out[key] = num
+  }
+  return out
+}
+
+/** 构造卡片「网关额外型号」分组数据（纯函数，便于单测与本地脚本直接调用）。 */
+export function buildOfficeAceExtraSelectionPayload(
+  models: readonly CodeArtsModelInfo[],
+  extraEnabled: readonly string[],
+  extraRatios: Readonly<Record<string, number>>,
+  unavailable: Readonly<Record<string, { id: string; reason: string; at: number }>>,
+  officialRates: Readonly<Record<string, number>>,
+): { enabled: string[]; ratios: Record<string, number>; choices: OfficeAceExtraChoiceRow[] } {
+  const officialLower = new Set(Object.keys(officialRates).map((k) => k.toLowerCase()))
+  const extraSet = new Set(extraEnabled.map((x) => x.trim().toLowerCase()).filter(Boolean))
+  const cleanRatios = sanitizeOfficeAceExtraRatios(extraRatios)
+  const seen = new Set<string>()
+  const choices: OfficeAceExtraChoiceRow[] = []
+  for (const m of models) {
+    const key = m.id.trim().toLowerCase()
+    if (key === '' || seen.has(key)) continue
+    seen.add(key)
+    const u = unavailable[key]
+    const available = u === undefined
+    const officialRatio = officialLower.has(key)
+    const customRatio = cleanRatios[key]
+    const cleanName = (stripModelSuffixes(m.name || m.id) || m.id).replace(/\s*🌿\s*$/, '').trim()
+    choices.push({
+      id: m.id,
+      name: cleanName,
+      ...(m.ratio === undefined ? {} : { ratio: m.ratio }),
+      ...(m.nightDiscount === true ? { nightDiscount: true } : {}),
+      contextWindow: m.contextWindow,
+      ...(m.contextWindowDiscovered !== undefined ? { contextWindowDiscovered: m.contextWindowDiscovered } : {}),
+      ...(m.contextWindowDiscovered !== undefined ? { contextWindowOverride: m.contextWindow } : {}),
+      maxTokens: m.maxTokens,
+      supportsImages: m.supportsImages === true,
+      available,
+      ...(u === undefined ? {} : { unavailableReason: u.reason }),
+      enabled: available && extraSet.has(key),
+      officialRatio,
+      ...(customRatio !== undefined ? { customRatio } : {}),
+    })
+  }
+  return { enabled: [...extraEnabled], ratios: cleanRatios, choices }
+}
+
+function extraSelectionOfDeps(deps: OfficeAceRoutesDeps) {
+  const cfg = readOfficeAceModelsConfig()
+  return buildOfficeAceExtraSelectionPayload(
+    deps.extraModels?.() ?? [],
+    cfg.extraEnabled,
+    cfg.extraRatios,
+    readOfficeAceUnavailable(),
+    deps.rates?.() ?? {},
+  )
 }
 
 function dockFlagsFromSettings() {
@@ -324,19 +423,31 @@ export function modelsSelectionHandler(deps: OfficeAceRoutesDeps) {
     const setEnabled = deps.setEnabledModels ?? writeOfficeAceEnabledModels
     if (req.method === 'GET') {
       const selection = selectionOfDeps(deps, enabledFn())
-      return json(res, 200, { selection, choices: selection.choices, restricted: selection.restricted, writable: true, unavailableCount: Object.keys(readOfficeAceUnavailable()).length })
+      return json(res, 200, { selection, choices: selection.choices, restricted: selection.restricted, writable: true, unavailableCount: Object.keys(readOfficeAceUnavailable()).length, extra: extraSelectionOfDeps(deps) })
     }
     if (req.method === 'POST') {
       if (!sameOrigin(req)) return json(res, 403, { error: 'cross_origin_forbidden' })
       try {
         const parsed = await readJsonBody(req)
-        const rawList = Array.isArray(parsed.enabledModels) ? parsed.enabledModels : Array.isArray(parsed.enabled) ? parsed.enabled : []
-        const ids = rawList.filter((x): x is string => typeof x === 'string')
-        // 空数组 = 全部启用（与 filterEnabledModels 语义一致）；但至少勾一个的体验交给卡片控制。
-        setEnabled(ids)
+        const hasMain = Array.isArray(parsed.enabledModels) || Array.isArray(parsed.enabled)
+        const hasExtra = Array.isArray(parsed.extraEnabled)
+        if (!hasMain && !hasExtra) return json(res, 400, { error: 'expected enabledModels or extraEnabled' })
+        let ids: string[] = [...(enabledFn() ?? [])]
+        if (hasMain) {
+          const rawList = Array.isArray(parsed.enabledModels) ? parsed.enabledModels : (parsed.enabled as unknown[])
+          ids = rawList.filter((x): x is string => typeof x === 'string')
+          // 空数组 = 全部启用（与 filterEnabledModels 语义一致）；但至少勾一个的体验交给卡片控制。
+          setEnabled(ids)
+        }
+        if (hasExtra) {
+          const extraIds = (parsed.extraEnabled as unknown[]).filter((x): x is string => typeof x === 'string')
+          const ratios = sanitizeOfficeAceExtraRatios(parsed.extraRatios)
+          if (deps.setExtraSelection !== undefined) deps.setExtraSelection(extraIds, ratios)
+          else writeOfficeAceExtraSelection(extraIds, ratios)
+        }
         deps.refreshLocal?.()
         const selection = selectionOfDeps(deps, ids)
-        return json(res, 200, { ok: true, enabled: ids, selection, unavailableCount: Object.keys(readOfficeAceUnavailable()).length })
+        return json(res, 200, { ok: true, enabled: ids, selection, unavailableCount: Object.keys(readOfficeAceUnavailable()).length, extra: extraSelectionOfDeps(deps) })
       } catch (error: unknown) {
         return json(res, 400, { error: error instanceof Error ? error.message : String(error) })
       }
@@ -352,7 +463,7 @@ export function refreshModelsHandler(deps: OfficeAceRoutesDeps) {
     try {
       await deps.refreshModels?.()
       const selection = selectionOfDeps(deps, undefined)
-      return json(res, 200, { ok: true, selection, models: selection.choices.length, unavailableCount: Object.keys(readOfficeAceUnavailable()).length })
+      return json(res, 200, { ok: true, selection, extra: extraSelectionOfDeps(deps), models: selection.choices.length, unavailableCount: Object.keys(readOfficeAceUnavailable()).length })
     } catch (error: unknown) {
       return json(res, 502, { ok: false, message: error instanceof Error ? error.message : String(error) })
     }
@@ -393,6 +504,12 @@ export function testModelHandler(deps: OfficeAceRoutesDeps) {
       // 实测打通：若曾在黑名单里则自动移出（对齐码道 forgetModelUnavailable）。
       forgetOfficeAceUnavailable(id)
       deps.refreshLocal?.()
+      // 顺带异步复测一次视觉（不阻塞「测试」返回），结果落盘后刷新目录与视觉标签。
+      void probeOfficeAceVisionOnce(fresh, id)
+        .then((ok) => {
+          if (ok !== null) deps.refreshLocal?.()
+        })
+        .catch(() => {})
       return json(res, 200, { ok: true, message: `OK (${ms} ms)`, ms, unavailable: false })
     } catch (error: unknown) {
       return json(res, 200, { ok: false, message: error instanceof Error ? error.message : String(error) })
@@ -420,7 +537,7 @@ export function unavailableModelsHandler(deps: OfficeAceRoutesDeps) {
         else deps.refreshLocal?.()
       }
       const selection = selectionOfDeps(deps, undefined)
-      return json(res, 200, { ok: true, selection, unavailableCount: Object.keys(readOfficeAceUnavailable()).length })
+      return json(res, 200, { ok: true, selection, extra: extraSelectionOfDeps(deps), unavailableCount: Object.keys(readOfficeAceUnavailable()).length })
     } catch (error: unknown) {
       return json(res, 502, { ok: false, message: error instanceof Error ? error.message : String(error) })
     }

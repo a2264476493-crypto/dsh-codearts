@@ -17,6 +17,8 @@ import { CodeArtsSessionSection } from './CodeArtsSessionSection.tsx'
 import { OfficeAceSessionSection } from './OfficeAceSessionSection.tsx'
 import { CodeArtsComposerHint, pickComposerHint } from './CodeArtsComposerHint.tsx'
 import { CodeArtsQueueAction } from './CodeArtsQueueAction.tsx'
+import { OfficeAceContextPane, OfficeAceContextToggle } from './OfficeAceContextMenu.tsx'
+import { OFFICEACE_CONTEXT_PANE_KEY } from '../officeace/context-options.ts'
 import { startLive } from './live-store.ts'
 import { CodeArtsPanelIcon, CodeArtsPanelPage } from './CodeArtsPanel.tsx'
 import { setSettingsEntryWanted, setSidebarPanelWanted, sidebarPanelWanted, settingsEntryWanted, subscribeSettingsEntryWanted, subscribeSidebarPanelWanted } from './panel-switch.ts'
@@ -64,6 +66,17 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
     'settings.section': {
       kind: 'list';
       scope: 'root';
+    };
+    /** 宿主 model-selection 在根菜单「推理等级」下方追加插件行，及对应二级子页。 */
+    'conversation.input.model.options': {
+      kind: 'list';
+      scope: 'session';
+      owner: { locked: boolean; openPane: (pane: { key: string; title: string }) => void };
+    };
+    'conversation.input.model.pane': {
+      kind: 'keyed';
+      scope: 'session';
+      owner: { locked: boolean; dismiss: () => void };
     };
   }
 }
@@ -428,6 +441,23 @@ export function apply(ctx: ClientContext): void {
       }))
     } catch (error: unknown) {
       console.error('[dsh-codearts] user message actions slot unavailable:', error)
+    }
+
+    // 果办模型菜单「上下文」子菜单（官方 options + pane 插槽，仅当前模型为 officeace 时渲染）。
+    try {
+      liveSlots.push(ctx.slots.inject('conversation.input.model.options', () =>
+        ctx.slots.register({
+          name: 'conversation.input.model.options',
+          id: 'officeace-context',
+          order: 20,
+        }, OfficeAceContextToggle)))
+      liveSlots.push(ctx.slots.inject('conversation.input.model.pane', () =>
+        ctx.slots.register({
+          name: 'conversation.input.model.pane',
+          key: OFFICEACE_CONTEXT_PANE_KEY,
+        }, OfficeAceContextPane)))
+    } catch (error: unknown) {
+      console.error('[dsh-codearts] officeace model context menu slot unavailable:', error)
     }
 
     // 共享轮询：状态 60s、排队 5s。三个新槽位与积分条读同一份数据。
