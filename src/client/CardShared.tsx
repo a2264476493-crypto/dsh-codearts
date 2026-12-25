@@ -24,6 +24,7 @@ export interface ModelChoice {
   benefit?: boolean
   blocked?: boolean
   ratio?: string
+  nightDiscount?: boolean
   supportsImages?: boolean
   invokeCount?: number
   error?: string
@@ -79,6 +80,28 @@ export function formatClock(ts: number | undefined): string {
 /** 目录里的 name 自带「 · x0.18 · 福利」尾巴，这里已经用 Tag / modelMeta 表达了就别重复。 */
 export function modelName(choice: ModelChoice): string {
   return stripModelSuffixes(choice.name)
+}
+
+/** 夜间/分时折扣小标：官方绿色 rgb(92,179,0) 的折扣签造型（自绘简化 SVG，仅 nightDiscount 型号渲染）。 */
+export function NightDiscountBadge(): React.ReactElement {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 16 16"
+      fill="none"
+      aria-hidden="true"
+      style={{ marginRight: 4, verticalAlign: '-2px', flexShrink: 0 }}
+    >
+      <path
+        d="M2.2 7.1V2.8c0-.33.27-.6.6-.6h4.3c.27 0 .53.11.72.3l5.7 5.7c.33.33.33.87 0 1.2l-4.3 4.3c-.33.33-.87.33-1.2 0l-5.7-5.7c-.19-.19-.3-.45-.3-.72Z"
+        stroke="#5CB300"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+      />
+      <circle cx="5.5" cy="5.5" r="1.2" fill="#5CB300" />
+    </svg>
+  )
 }
 
 export function formatTokens(value: number): string {
@@ -599,8 +622,12 @@ export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
             <Tag tone="warning">{t('modelError')}</Tag>
           </span>
         )}
-        {(choice.ratio !== undefined || choice.supportsImages === true || choice.invokeCount !== undefined) && (
-          <span className={styles.modelMeta}>
+        {(choice.ratio !== undefined || choice.supportsImages === true || choice.invokeCount !== undefined || choice.nightDiscount === true) && (
+          <span
+            className={styles.modelMeta}
+            title={choice.nightDiscount === true ? '夜间优惠（该型号有分时段折扣）' : undefined}
+          >
+            {choice.nightDiscount === true && <NightDiscountBadge />}
             {[
               choice.ratio,
               choice.supportsImages === true ? t('modelImages') : undefined,

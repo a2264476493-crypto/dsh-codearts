@@ -134,6 +134,8 @@ export interface CodeArtsModelChoice {
   blocked?: boolean
   /** 已格式化的积分倍率（`x0.18`；福利恒为 `x0.00`，上游没给倍率时缺省）。 */
   ratio?: string
+  /** 含夜间/分时段折扣优惠（卡片在倍率旁显示绿色折扣标；码道缺省不显示）。 */
+  nightDiscount?: boolean
   /** 支持图片输入（卡片据此挂「识图」Tag；纯文本模型缺省）。 */
   supportsImages?: boolean
   /**

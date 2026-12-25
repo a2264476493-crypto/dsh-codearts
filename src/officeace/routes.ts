@@ -190,7 +190,8 @@ function choiceList(deps: OfficeAceRoutesDeps): CodeArtsModelChoice[] {
   const ctxOverrides = s.contextWindowOverrides ?? {}
   const maxOverrides = s.maxTokensOverrides ?? {}
   return (deps.models?.() ?? []).map((m) => {
-    const cleanName = stripModelSuffixes(m.name || m.id) || m.id
+    // 卡片里已用 nightDiscount 画 SVG 折扣标，剥掉目录名里给纯文字下拉准备的 🌿 与倍率尾巴。
+    const cleanName = (stripModelSuffixes(m.name || m.id) || m.id).replace(/\s*🌿\s*$/, '').trim()
     const r = rates[m.id]
     const fromRate = typeof r === 'number' && Number.isFinite(r) ? `x${Number(r.toFixed(4)).toFixed(2)}` : undefined
     const ratioText = m.ratio ?? fromRate
@@ -202,6 +203,7 @@ function choiceList(deps: OfficeAceRoutesDeps): CodeArtsModelChoice[] {
       id: m.id,
       name: cleanName,
       ...(ratioText === undefined ? {} : { ratio: ratioText }),
+      ...(m.nightDiscount === true ? { nightDiscount: true } : {}),
       supportsImages: m.supportsImages === true,
       contextWindow: ctxOv ?? m.contextWindow,
       ...(ctxDiscovered === undefined ? {} : { contextWindowDiscovered: ctxDiscovered }),

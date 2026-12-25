@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { stripModelSuffixes } from '../src/catalog.ts'
 import { toOfficeAcePresetModels } from '../src/officeace/catalog.ts'
 import {
+  hasOfficeAceNightDiscount,
   officeAceEffectiveRate,
   parseOfficeAceRateRules,
   resolveActiveOfficeAceRateRule,
@@ -71,9 +73,41 @@ describe('OfficeAce 分时段倍率（credit_cost_rules）', () => {
       ]),
     }
     const night = buildOfficeAceCatalog(list, rates, {}, {}, { rules, now: new Date('2026-12-25T14:00:00Z') })
-    expect(night.map((m) => m.name)).toEqual(['GLM-5.2 · x0.49', 'DeepSeek-V4.1-Flash-1017 · x0.12'])
+    expect(night.map((m) => m.name)).toEqual(['GLM-5.2 🌿 · x0.49', 'DeepSeek-V4.1-Flash-1017 🌿 · x0.12'])
     const day = buildOfficeAceCatalog(list, rates, {}, {}, { rules, now: new Date('2026-12-25T04:00:00Z') })
-    expect(day.map((m) => m.name)).toEqual(['GLM-5.2 · x0.70', 'DeepSeek-V4.1-Flash-1017 · x0.18'])
+    // 与官方一致：白天倍率切回日间价，夜间优惠标仍保留
+    expect(day.map((m) => m.name)).toEqual(['GLM-5.2 🌿 · x0.70', 'DeepSeek-V4.1-Flash-1017 🌿 · x0.18'])
+    expect(night.every((m) => m.nightDiscount === true)).toBe(true)
+  })
+
+  it('夜间优惠标记判定与官方 hasNightDiscount 一致，普通全天倍率不带绿叶', () => {
+    expect(hasOfficeAceNightDiscount(NIGHT_RULES)).toBe(true)
+    expect(hasOfficeAceNightDiscount(undefined)).toBe(false)
+    expect(
+      hasOfficeAceNightDiscount(parseOfficeAceRateRules([{ condition_type: 'always', credit_cost_coefficient: '0.79' }])),
+    ).toBe(false)
+    // 两条分时规则但系数相同不算优惠
+    expect(
+      hasOfficeAceNightDiscount(
+        parseOfficeAceRateRules([
+          { condition_type: 'time', credit_cost_coefficient: '0.5', start_time: '08:00:00', end_time: '20:00:00' },
+          { condition_type: 'time', credit_cost_coefficient: '0.5', start_time: '20:00:00', end_time: '08:00:00' },
+        ]),
+      ),
+    ).toBe(false)
+
+    const list = toOfficeAcePresetModels([{ id: 'glm-5.3' }])
+    const catalog = buildOfficeAceCatalog(list, { 'glm-5.3': 0.79 }, {}, {}, {
+      rules: { 'glm-5.3': parseOfficeAceRateRules([{ condition_type: 'always', credit_cost_coefficient: '0.79' }]) },
+      now: new Date('2026-12-25T14:00:00Z'),
+    })
+    expect(catalog[0]?.name).toBe('GLM-5.3 · x0.79')
+    expect(catalog[0]?.nightDiscount).toBeUndefined()
+
+    // 卡片层剥掉倍率与文字绿叶后得到干净模型名（与 routes.ts choiceList 同一规则）
+    const stripCard = (n: string): string => (stripModelSuffixes(n) || n).replace(/\s*🌿\s*$/, '').trim()
+    expect(stripCard('GLM-5.2 🌿 · x0.49')).toBe('GLM-5.2')
+    expect(stripCard('GLM-5.3 · x0.79')).toBe('GLM-5.3')
   })
 })
 

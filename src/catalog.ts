@@ -69,6 +69,8 @@ export interface CodeArtsModelInfo {
    * 来自模型发现；福利模型由展示层强制成 `x0.00`，不依赖上游是否给 credit。
    */
   ratio?: string
+  /** 是否含夜间/分时段最低档优惠（OfficeAce 官方预置规则判定；码道不设置，展示层仅在该标记为 true 时画折扣标）。 */
+  nightDiscount?: boolean
   /**
    * 该模型走限时福利（免费套餐）路由。
    *

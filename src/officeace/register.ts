@@ -14,7 +14,7 @@ import { createOfficeAceAdapter } from './adapter.ts'
 import { toCatalogModels, toOfficeAcePresetModels } from './catalog.ts'
 import { getOfficeAceCreditCache, claimOfficeAceAccount, type OfficeAceCreditCache } from './credits.ts'
 import { OFFICEACE_DISPLAY_NAME, OFFICEACE_PROVIDER, type OfficeAceAccount } from './protocol.ts'
-import { officeAceEffectiveRate, type OfficeAceRateRule } from './rates.ts'
+import { hasOfficeAceNightDiscount, officeAceEffectiveRate, type OfficeAceRateRule } from './rates.ts'
 import { createOfficeAceShim, type OfficeAceShim } from './shim.ts'
 import {
   readOfficeAceAccount,
@@ -88,14 +88,20 @@ export function buildOfficeAceCatalog(
     const rules = rateOptions?.rules?.[m.id] ?? rateOptions?.rules?.[m.name]
     const r = officeAceEffectiveRate(rates[m.id] ?? rates[m.name], rules, rateOptions?.now)
     const ratioText = r !== undefined && Number.isFinite(r) ? fmtRatio(r) : undefined
+    // 对齐官方下拉：带夜间优惠的型号在模型名旁显示折扣标。宿主原生下拉只渲染纯文字，
+    // 这里用绿叶符号代替 SVG 图标（放在倍率前，与官方「图标在名字后、倍率前」顺序一致）；
+    // 插件卡片内则通过 nightDiscount 字段画真正的绿色折扣 SVG。
+    const nightDiscount = hasOfficeAceNightDiscount(rules)
+    const labelBase = nightDiscount ? `${baseName} 🌿` : baseName
     const ctxOv = ctxOverrides[m.id]
     const maxOv = maxOverrides[m.id]
     const contextWindow = ctxOv ?? m.contextWindow
     const maxTokens = maxOv ?? m.maxTokens
     return {
       ...m,
-      name: ratioText !== undefined ? `${baseName} · ${ratioText}` : baseName,
+      name: ratioText !== undefined ? `${labelBase} · ${ratioText}` : labelBase,
       ...(ratioText === undefined ? {} : { ratio: ratioText }),
+      ...(nightDiscount ? { nightDiscount: true } : {}),
       contextWindowKnown: true,
       ...(ctxOv !== undefined && ctxOv !== m.contextWindow ? { contextWindowDiscovered: m.contextWindow } : {}),
       contextWindow,

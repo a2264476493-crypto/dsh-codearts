@@ -117,3 +117,19 @@ export function officeAceEffectiveRate(
   }
   return base !== undefined && Number.isFinite(base) ? base : undefined
 }
+
+/**
+ * 是否存在夜间/分时段折扣（对齐官方客户端 `rf` 里的 `hasNightDiscount`）：
+ * 分时规则至少 2 条、且最低系数严格小于最高系数（能找到夜间最低档规则）。
+ * 与当前时刻无关，因此该标记与官方一样全天显示。
+ */
+export function hasOfficeAceNightDiscount(rules: readonly OfficeAceRateRule[] | undefined): boolean {
+  if (!Array.isArray(rules)) return false
+  const values = rules
+    .filter((rule) => rule.conditionType === 'time')
+    .map((rule) => Number(rule.creditCostCoefficient))
+    .filter((n) => Number.isFinite(n))
+  if (values.length < 2) return false
+  return Math.min(...values) < Math.max(...values)
+}
+
