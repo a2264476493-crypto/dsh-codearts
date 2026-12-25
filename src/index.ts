@@ -56,6 +56,9 @@ import { CodeArtsCreditCache } from './credits.ts'
 import { createCodeArtsAdapter, CODEARTS_PROVIDER } from './adapter.ts'
 import { probePiAiCompat } from './pi-ai-compat.ts'
 import { createCodeArtsShim, recentRequestShapes, recentUsageShapes } from './shim.ts'
+import { registerOfficeAce, type OfficeAceRegisterContext } from './officeace/register.ts'
+import { registerOfficeAceRoutes, type OfficeAceRouteContext } from './officeace/routes.ts'
+import { hasOfficeAceAccount, readOfficeAceEnabledModels, writeOfficeAceEnabledModels } from './officeace/store.ts'
 import { registerCodeArtsStatusRoute, runInteractiveLogin, summarizeClaims } from './web-status.ts'
 import type {
   CodeArtsAccountCredits,
@@ -139,6 +142,11 @@ export const CODEARTS_SETTINGS_NS = 'codearts' as SettingsNamespace
 export interface Config {
   /** Allowlist of CodeArts model ids offered in the model pickers. */
   enabledModels?: string[]
+  /**
+   * 是否启用并列的 `officeace`（华为云果办）provider。默认关闭；存在
+   * `$DSH_HOME/.officeace-auth.json` 时也会自动启用。关闭时完全不注册 provider 与路由。
+   */
+  officeaceEnabled?: boolean
   /**
    * 按模型 id 强制覆盖 `contextWindow`（id 大小写不敏感，值 = tokens）。
    *
@@ -253,6 +261,7 @@ function unwrapConfig(value: unknown): Config {
 
 export const Config: z<Config> = z.object({
   enabledModels: z.array(z.string()).description('Model ids offered in the model pickers (empty means every model)').volatile(),
+  officeaceEnabled: z.boolean().default(false).description('Enable the side-by-side OfficeAce (Huawei Cloud 果办) provider. Also auto-enabled when $DSH_HOME/.officeace-auth.json exists.').volatile(),
   contextWindowOverrides: z.dict(z.natural()).description('Per-model contextWindow overrides (model id → tokens). Discovery reports the nominal server window, which the free tier may not actually serve (issue #9); an override wins over it, and the in-process learned upper bound still clamps it.').volatile(),
   maxTokensOverrides: z.dict(z.natural()).description('Per-model max output tokens (model id → tokens, issue #15). The override becomes that model\'s ceiling and may exceed the 65536 global cap; rejected values still self-heal by halving the ceiling.').volatile(),
   maxConcurrentPerAccount: z.natural().default(DEFAULT_MAX_CONCURRENT).description('Default per-account in-flight request cap (default 2). Upstream session slots depend on the plan: measured 3 on the free tier and 5 on enterprise (issue #16); leave one spare for the CodeArts web console. Applies immediately.').volatile(),
@@ -274,6 +283,11 @@ export const Config: z<Config> = z.object({
 
 function settingsCompatNamespace(ctx: Context): SettingsNamespace {
   return resolveSettingsNamespaceCompat(ctx, ctx.get('settings'), CODEARTS_SETTINGS_NS)
+}
+
+/** OfficeAce 用独立 settings 命名空间，避免与 codearts 的 provider 目录互相覆盖。 */
+function officeAceSettingsNamespace(ctx: Context): SettingsNamespace {
+  return resolveSettingsNamespaceCompat(ctx, ctx.get('settings'), 'officeace' as SettingsNamespace)
 }
 
 /**
@@ -1287,6 +1301,38 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
       } catch {
         releaseAdapter?.()
         releaseDirectory?.()
+      }
+      // ---- OfficeAce（果办）并列 provider：开关开启或存在账号文件才启用 ----
+      try {
+        if (current().officeaceEnabled === true || hasOfficeAceAccount()) {
+          const oaHandle = await registerOfficeAce(ctx as unknown as OfficeAceRegisterContext, {
+            settingsNs: officeAceSettingsNamespace(ctx),
+            enabledModels: () => readOfficeAceEnabledModels(),
+            resolveAttachments: () => ctx.get('attachments'),
+          })
+          writeDebugLog?.(`bootstrap: officeace provider registered (catalog=${oaHandle.catalog.current().length})`)
+          ctx.inject(['webServer'], webCtx =>
+            registerOfficeAceRoutes(webCtx as unknown as OfficeAceRouteContext, {
+              models: () => oaHandle.catalog.current(),
+              refreshModels: oaHandle.refreshModels,
+              refreshLocal: oaHandle.refreshLocal,
+              rates: oaHandle.rates,
+              enabledModels: () => readOfficeAceEnabledModels(),
+              setEnabledModels: (ids: string[]) => {
+                writeOfficeAceEnabledModels(ids)
+                try {
+                  ctx.emit('llm/models-updated', 'officeace')
+                } catch {
+                  /* 老宿主无此事件时忽略 */
+                }
+              },
+              creditsCache: oaHandle.creditsCache,
+              logger: ctx.logger,
+            }),
+          )
+        }
+      } catch (error: unknown) {
+        ctx.logger.warn('dsh-codearts: officeace provider 注册失败', error)
       }
       startup.stage = 'discovery'
       // 首轮发现等它完成（自带超时）；超时就按空目录继续，发现循环随后补上。

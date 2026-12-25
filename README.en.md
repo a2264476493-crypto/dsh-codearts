@@ -65,6 +65,17 @@ browser by `dsh-client-hmr`.
    callback and the credential is written to `$DSH_HOME/.codearts-auth.json`.
 3. Start a new conversation, pick the `codearts` provider, then pick a model.
 
+## OfficeAce (optional second provider)
+
+In addition to CodeArts, this plugin can connect to Huawei Cloud's OfficeAce (`officeace`) as an
+independent second provider. It is **disabled by default** and does not change any CodeArts behaviour.
+
+- **Opt-in**: set `officeaceEnabled: true` in the plugin configuration (or add an OfficeAce account file).
+- **Sign-in**: account page has its own cookie/paste-token import and device-code sign-in flow, isolated from CodeArts tokens and accounts.
+- **Models & credits**: model list is fetched per provider; models that fail live probing with 401/404 are excluded until they recover, and manual overrides are remembered. Remaining credits use the OfficeAce remaining-credit semantics (not CodeArts's consumed-usage field).
+- **UI**: OfficeAce shares the card layout, usage heatmap and input-bar credit dock with CodeArts, rendered in its own slots and sections so the two providers never overwrite each other.
+- **Auto-claim**: optional daily credit claim is **off by default**, matching CodeArts's auto sign-in default.
+
 ## CLI
 
 ```sh

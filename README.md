@@ -19,6 +19,22 @@
 - **降级路径**：也可以在卡片里直接粘贴安全令牌，适用于脚本或排查场景。
 - **命令行**：`status` / `models` / `usage` / `identity` / `doctor` / `logout` 六个子命令，便于在无图形界面时检查登录状态、发现模型与查用量。
 
+## OfficeAce（果办，可选第二 provider）
+
+本插件同时内置 `officeace` provider，用于接入华为云 **果办 OfficeAce**（AgentArts / MaaS 模型网关）：
+
+- 与码道同一套**浏览器 OAuth 登录**体验（PKCE + DPoP；云端 `state` + 轮询授权码，**无需安装 OfficeAce 桌面端**）。
+- 登录后自动换取账号自己网关的地址与 Basic(appKey:appSecret)，提供**模型列表、对话、`/v1/subscription` 积分与 `bonus/claim` 签到**。
+- 多账号独立存放 `$DSH_HOME/.officeace-accounts.json`（自动迁移旧单账号 `.officeace-auth.json`，旧文件只读不改），与码道账号互不影响；STS 临时凭据到期前自动刷新并单飞落盘。
+- 支持多账号启停/切换/备注/删除、对话按号故障转移（429/402/401/403 自动换下一个启用账号，重登非当前账号不抢 active）。
+- 模型白名单勾选（空列表表示全部启用）、上下文窗口/最大输出覆盖与滑块弹层、两位小数倍率后缀；同 id 大小写重复项自动去重。「实测可用性」会把实测返回 404/401 的不可用型号**持久化写入 `~/.dsh/.officeace-unavailable.json` 黑名单并直接踢出模型列表与模型选择器**（429 限流、超时、5xx 不误杀），重启后依然生效；手动测试打通自动移出黑名单，页面也提供「恢复已移出型号」一键清空恢复（对齐码道「只标记可恢复」思路的果办增强版）。
+- 积分口径与上游 `/v1/subscription/usage` 消费流水核对一致：`points` 为总额、`current_value` 为**已消耗**值，**剩余 = `points - current_value`**；临期积分按真实到期时间展示（如当日签到当晚 23:59 作废），Dock 弹层标题为 `OfficeAce 积分`，积分小数保留两位小数。`/api/officeace/unavailable-models` 提供黑名单查询与一键恢复（共 16 条 exact 路由）。
+- 设置卡片与码道同款四子页（账号/模型/用量/显示），复用共享展示组件与样式；输入框工具行与底部双槽位积分 Dock（`Provider OfficeAce`）独立隔离，不干扰码道 Dock 开关。
+- 用量账本独立落盘 `$DSH_HOME/.officeace-usage.json`；每日自动签到默认关闭（与码道一致，可在卡片「显示」页开启；上游按天去重）。
+- 门控：`officeaceEnabled` 配置为 `true` 或存在果办账号凭据（`.officeace-accounts.json` / `.officeace-auth.json`）时启用；未登录不影响码道功能。
+
+> 非官方插件，与华为云 / OfficeAce / CodeArts 无隶属关系；仅供个人学习研究，请遵守华为云服务条款。
+
 ## 安装
 
 详见 [INSTALL.md](./INSTALL.md)。核心是把 `package.json` + `lib/` + `cordis.patch.yml` 放进

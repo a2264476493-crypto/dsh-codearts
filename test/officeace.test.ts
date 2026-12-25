@@ -1,0 +1,768 @@
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { fitChatBody } from '../src/officeace/upstream.ts'
+import { formatOfficeAceModelName, toCatalogModels } from '../src/officeace/catalog.ts'
+import { hmacHex, signV4, signV11 } from '../src/officeace/signer.ts'
+import { mergeToken } from '../src/officeace/login.ts'
+import type { ControlResult } from '../src/officeace/upstream.ts'
+import {
+  accountsHandler,
+  claimHandler,
+  contextWindowHandler,
+  creditsHandler,
+  dockHandler,
+  loginStartHandler,
+  loginStatusHandler,
+  maxTokensHandler,
+  modelsHandler,
+  modelsSelectionHandler,
+  refreshModelsHandler,
+  statusHandler,
+  testModelHandler,
+  unavailableModelsHandler,
+  isOfficeAceModelUnavailable,
+} from '../src/officeace/routes.ts'
+import { buildOfficeAceCatalog } from '../src/officeace/register.ts'
+import type { OfficeAceRoutesDeps } from '../src/officeace/routes.ts'
+import {
+  OfficeAceCreditCache,
+  claimOutcomeOf,
+  loadOfficeAceCredits,
+  parseOfficeAceSubscription,
+} from '../src/officeace/credits.ts'
+import {
+  clearOfficeAceUnavailable,
+  markOfficeAceUnavailable,
+  readOfficeAceUnavailable,
+  officeAceAccountId,
+  readActiveOfficeAceId,
+  readOfficeAceAccounts,
+  readOfficeAceEnabledModels,
+  readOfficeAceSettings,
+  writeOfficeAceAccount,
+} from '../src/officeace/store.ts'
+import { officeAceUsageSnapshot } from '../src/officeace/usage.ts'
+import { createOfficeAceShim } from '../src/officeace/shim.ts'
+import type { OfficeAceAccount } from '../src/officeace/protocol.ts'
+import type { CodeArtsCreditSnapshot } from '../src/credits.ts'
+import type { UsageSnapshot } from '../src/usage.ts'
+
+function fakeReq(method: string, url: string, body?: unknown, headers: Record<string, string> = {}): never {
+  const ee = new EventEmitter() as EventEmitter & { method: string; url: string; headers: Record<string, string> }
+  ee.method = method
+  ee.url = url
+  ee.headers = headers
+  process.nextTick(() => {
+    if (body !== undefined) ee.emit('data', Buffer.from(JSON.stringify(body)))
+    ee.emit('end')
+  })
+  return ee as never
+}
+
+function fakeRes() {
+  const res = {
+    statusCode: 0,
+    headers: {} as Record<string, string>,
+    body: '',
+    writeHead(s: number, h?: Record<string, string>) {
+      this.statusCode = s
+      Object.assign(this.headers, h ?? {})
+    },
+    setHeader(k: string, v: string) {
+      this.headers[k] = v
+    },
+    end(b?: unknown) {
+      this.body = typeof b === 'string' ? b : b === undefined ? '' : String(b)
+    },
+  }
+  return res
+}
+
+function makeAccount(uid: string, overrides: Partial<OfficeAceAccount> = {}): OfficeAceAccount {
+  return {
+    uid,
+    userName: `user-${uid}`,
+    access: `ak-${uid}`,
+    secret: `sk-${uid}`,
+    securityToken: `st-${uid}`,
+    projectId: 'proj-1',
+    expires: Date.now() + 24 * 3_600_000,
+    refresh: `refresh-${uid}`,
+    refreshExpiresAt: Date.now() + 7 * 24 * 3_600_000,
+    appKey: `appkey-${uid}`,
+    appSecret: `appsecret-${uid}`,
+    baseUrl: `https://gw-${uid}.example.com/v2`,
+    enabled: true,
+    ...overrides,
+  }
+}
+
+function fakeSnapshot(remain = 100): CodeArtsCreditSnapshot {
+  return {
+    credits: {
+      planName: '个人体验版',
+      planNameEn: 'Trial',
+      specCode: 'trial',
+      planStatus: 'active',
+      isCreditPackage: true,
+      total: { total: 300, used: 300 - remain, remain, expiring: 0 },
+      fetchedAt: Date.now(),
+    },
+    welfare: { claimable: true, claimedToday: false, amount: 50 },
+  } as CodeArtsCreditSnapshot
+}
+
+function fakeCache(map: Record<string, { ok?: CodeArtsCreditSnapshot; error?: string }> = {}) {
+  const get = vi.fn(async (a: OfficeAceAccount) => {
+    const entry = map[officeAceAccountId(a)]
+    if (entry?.error !== undefined) return { phase: 'error' as const, message: entry.error, at: Date.now() }
+    return { phase: 'ok' as const, value: entry?.ok ?? fakeSnapshot(), at: Date.now() }
+  })
+  const invalidate = vi.fn()
+  return { cache: { get, invalidate } as unknown as OfficeAceCreditCache, get, invalidate }
+}
+
+async function tempUsageSnapshot(home: string): Promise<UsageSnapshot> {
+  return officeAceUsageSnapshot(home)
+}
+
+let tempHome = ''
+let prevDshHome: string | undefined
+
+beforeEach(() => {
+  tempHome = mkdtempSync(join(tmpdir(), 'oa-test-home-'))
+  prevDshHome = process.env.DSH_HOME
+  process.env.DSH_HOME = tempHome
+})
+
+afterEach(() => {
+  if (prevDshHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = prevDshHome
+  rmSync(tempHome, { recursive: true, force: true })
+  vi.unstubAllGlobals()
+})
+
+function baseDeps(overrides: Partial<OfficeAceRoutesDeps> = {}): OfficeAceRoutesDeps {
+  const { cache } = fakeCache()
+  return {
+    models: () => [
+      { id: 'm1', name: 'M1 · x0.79', contextWindow: 131_072, maxTokens: 8192, supportsImages: false, ratio: 'x0.79' } as never,
+      { id: 'm2', name: 'M2', contextWindow: 65_536, maxTokens: 4096, supportsImages: true } as never,
+    ],
+    creditsCache: cache,
+    usageSnapshot: () => tempUsageSnapshot(tempHome),
+    logger: { warn: () => {} },
+    ...overrides,
+  }
+}
+
+describe('officeace fitChatBody', () => {
+  it('strips thinking params for glm-5.3 and bumps max_tokens', () => {
+    const out = JSON.parse(
+      fitChatBody(
+        JSON.stringify({ model: 'glm-5.3', messages: [], thinking: { type: 'enabled' }, reasoning_effort: 'high', max_tokens: 100 }),
+      ),
+    )
+    expect(out.thinking).toBeUndefined()
+    expect(out.reasoning_effort).toBeUndefined()
+    expect(out.max_tokens).toBe(100 + 1024)
+  })
+
+  it('clamps temperature/top_p and adds stream_options when streaming', () => {
+    const out = JSON.parse(fitChatBody(JSON.stringify({ model: 'x', messages: [], temperature: 5, top_p: 2, stream: true })))
+    expect(out.temperature).toBe(2)
+    expect(out.top_p).toBe(1)
+    expect(out.stream_options).toEqual({ include_usage: true })
+  })
+
+  it('passes through non-JSON unchanged', () => {
+    expect(fitChatBody('not json')).toBe('not json')
+  })
+})
+
+describe('officeace catalog mapping', () => {
+  it('filters inactive models and fills defaults', () => {
+    const models = toCatalogModels([
+      { id: 'a', status: 'active' },
+      { id: 'b', status: 'deprecated' },
+      { id: 'c', max_input_tokens: 1000, max_output_tokens: 50 },
+    ])
+    expect(models.map((m) => m.id)).toEqual(['a', 'c'])
+    expect(models[0].contextWindow).toBe(131_072)
+    expect(models[1].contextWindow).toBe(1000)
+    expect(models[1].maxTokens).toBe(50)
+    expect(models[0].supportsImages).toBe(false)
+  })
+
+  it('dedupes case-insensitive ids keeping larger context window and prettifies names', () => {
+    const models = toCatalogModels([
+      { id: 'GLM-5.4', context_length: 131072 },
+      { id: 'glm-5.4', context_length: 1000000 },
+      { id: 'kimi-k3.1-pro-highspeed' },
+      { id: 'openpangu-2.1-pro' },
+      { id: 'deepseek-v4.1-flash-1017' },
+    ])
+    expect(models.map(m => m.id)).toEqual(['glm-5.4', 'kimi-k3.1-pro-highspeed', 'openpangu-2.1-pro', 'deepseek-v4.1-flash-1017'])
+    expect(models[0].contextWindow).toBe(1_000_000)
+    expect(formatOfficeAceModelName('glm-5.3-flash')).toBe('GLM-5.3-Flash')
+    expect(models[1].name).toBe('Kimi-K3.1-Pro-Highspeed')
+    expect(models[2].name).toBe('OpenPangu-2.1-Pro')
+    expect(models[3].name).toBe('DeepSeek-V4.1-Flash-1017')
+  })
+})
+
+describe('officeace signer', () => {
+  it('hmacHex returns 64 hex chars', () => {
+    expect(hmacHex('key', 'data')).toMatch(/^[0-9a-f]{64}$/)
+  })
+  it('signV4 emits SDK-HMAC-SHA256 with the given credential', () => {
+    const h = signV4({
+      method: 'GET',
+      url: 'https://example.com/v1/x?a=1',
+      credential: { accessKey: 'AK', secretKey: 'SK' },
+      sdkDateOverride: '20260101T000000Z',
+    })
+    expect(h.Authorization).toContain('SDK-HMAC-SHA256 Access=AK')
+    expect(h['X-Sdk-Date']).toBe('20260101T000000Z')
+    expect(h.Host).toBe('example.com')
+  })
+  it('signV11 derives the region/apic scope', () => {
+    const h = signV11({
+      method: 'GET',
+      url: 'https://example.com/v1/subscription',
+      credential: { accessKey: 'AK', secretKey: 'SK' },
+      sdkDateOverride: '20260101T000000Z',
+    })
+    expect(h.Authorization).toContain('V11-HMAC-SHA256 Credential=AK/20260101/cn-southwest-2/apic')
+  })
+})
+
+describe('officeace mergeToken', () => {
+  it('folds credentials + refresh token', () => {
+    const a = mergeToken(
+      {},
+      {
+        credentials: { access_key_id: 'A', secret_access_key: 'S', security_token: 'T', expiration: '2030-01-01T00:00:00Z' },
+        refresh_token: 'r',
+      },
+    )
+    expect(a.access).toBe('A')
+    expect(a.secret).toBe('S')
+    expect(a.refresh).toBe('r')
+    expect(a.expires).toBeGreaterThan(0)
+  })
+})
+
+describe('officeace subscription parsing & claim outcome', () => {
+  const now = new Date(2026, 11, 25, 12, 0, 0).getTime() // 2026-12-25 12:00 local
+
+  it('treats current_value as USED credits (reconciled with usage consumed_amount), ignores expired bonus', () => {
+    const sub = {
+      skus: [{ sku_name: '个人付费版', sku_code: 'p1', points: '500', current_value: '450', subscribe_status: 'SUBSCRIBED', effective_time: '2026-12-20T00:00:00Z', expired_time: '2027-01-20T00:00:00Z' }],
+      bonus_skus: [
+        // 当日签到：已用 10 点 → 剩 40 点，今晚 23:59:59 到期 → 临期 40
+        { activity_id: 'bonus-daily-checkin-2026', activity_name: '每日签到有礼', cbc_resource_id: 'bonus:x:daily', points: '50', current_value: '10', status: 'SUBSCRIBED', effective_time: new Date(2026, 11, 25, 9, 0, 0).toISOString(), expired_time: new Date(2026, 11, 25, 23, 59, 59).toISOString() },
+        // 昨天已过期但仍残留 SUBSCRIBED 的礼包：必须剔除
+        { activity_id: 'bonus-daily-checkin-2026', activity_name: '每日签到有礼', cbc_resource_id: 'bonus:y:daily', points: '50', current_value: '0', status: 'SUBSCRIBED', effective_time: new Date(2026, 11, 24, 9, 0, 0).toISOString(), expired_time: new Date(2026, 11, 24, 23, 59, 59).toISOString() },
+        // 远期礼包：已用 275 → 剩 25，有效但不临期
+        { activity_id: 'bonus-new-user-2026', activity_name: '新用户福利', points: '300', current_value: '275', status: 'SUBSCRIBED', effective_time: '2026-12-04T09:04:02Z', expired_time: '2027-01-03T09:04:02Z' },
+      ],
+    }
+    const snap = parseOfficeAceSubscription(sub, now)
+    // 总额 500 + 50 + 300 = 850；已用 450 + 10 + 275 = 735；剩余 50 + 40 + 25 = 115
+    expect(snap.credits.total.total).toBe(850)
+    expect(snap.credits.total.remain).toBeCloseTo(115, 6)
+    expect(snap.credits.total.used).toBeCloseTo(735, 6)
+    expect(snap.credits.total.expiring).toBe(40)
+    expect(snap.credits.planName).toBe('个人付费版')
+    expect(snap.credits.planStatus).toBe('active')
+    expect(snap.credits.periodEnd).toBe('2027-01-20')
+    expect(snap.planExpireAt).toBe(Date.parse('2027-01-20T00:00:00Z'))
+    expect(snap.expiringAt).toBe(new Date(2026, 11, 25, 23, 59, 59).getTime())
+    expect(snap.welfare?.claimedToday).toBe(true)
+    expect(snap.welfare?.claimable).toBe(false)
+    expect(snap.welfare?.amount).toBe(50)
+  })
+
+  it('matches real trial-plan payload (skus has no points; 300 new-user used 277.03 + 50 checkin used 5.11 => remain ~67.86)', () => {
+    const sub = {
+      skus: [{ sku_name: '个人体验版', sku_code: 'officeace.personal.package.trial', subscribe_status: 'SUBSCRIBED', expired_time: '2027-01-04T09:04:02.118Z' }],
+      bonus_skus: [
+        { activity_id: 'bonus-new-user-2026', activity_name: '新用户专属福利', points: '300', current_value: '277.03078904109594', status: 'SUBSCRIBED', effective_time: '2026-12-04T09:04:02.528Z', expired_time: '2027-01-03T09:04:02.528Z' },
+        { activity_id: 'bonus-daily-checkin-2026', activity_name: '每日签到有礼', cbc_resource_id: 'bonus:daily', points: '50', current_value: '5.112481047370544', status: 'SUBSCRIBED', effective_time: new Date(2026, 11, 25, 16, 18, 3).toISOString(), expired_time: new Date(2026, 11, 25, 23, 59, 59).toISOString() },
+      ],
+    }
+    const evening = new Date(2026, 11, 25, 21, 44, 0).getTime()
+    const snap = parseOfficeAceSubscription(sub, evening)
+    expect(snap.credits.total.total).toBeCloseTo(350, 6)
+    expect(snap.credits.total.used).toBeCloseTo(282.1432700884665, 6)
+    expect(snap.credits.total.remain).toBeCloseTo(67.8567299115335, 6)
+    expect(snap.credits.total.expiring).toBeCloseTo(44.887518952629456, 6)
+    expect(snap.expiringAt).toBe(new Date(2026, 11, 25, 23, 59, 59).getTime())
+    expect(snap.welfare?.claimedToday).toBe(true)
+  })
+
+  it('marks claimedToday false when only yesterday check-in exists', () => {
+    const sub = {
+      skus: [],
+      bonus_skus: [
+        { activity_id: 'bonus-daily-checkin-2026', cbc_resource_id: 'bonus:x:daily', points: '50', current_value: '0', status: 'SUBSCRIBED', effective_time: new Date(2026, 11, 24, 9, 0, 0).toISOString(), expired_time: new Date(2026, 11, 24, 23, 59, 59).toISOString() },
+      ],
+    }
+    const snap = parseOfficeAceSubscription(sub, now)
+    expect(snap.welfare?.claimedToday).toBe(false)
+    expect(snap.welfare?.claimable).toBe(true)
+    expect(snap.credits.total.remain).toBe(0)
+  })
+
+  it('claimOutcomeOf maps empty bonus_skus on HTTP 200 to already', () => {
+    const already = claimOutcomeOf({ status: 200, ok: true, json: { bonus_skus: [] }, text: '{"bonus_skus":[]}' } as ControlResult)
+    expect(already).toEqual({ ok: true, claimed: false, state: 'already', amount: 0, message: '' })
+
+    const granted = claimOutcomeOf({ status: 200, ok: true, json: { bonus_skus: [{ points: '50' }] }, text: '' } as ControlResult)
+    expect(granted.ok).toBe(true)
+    expect(granted.claimed).toBe(true)
+    expect(granted.state).toBe('claimed')
+    expect(granted.amount).toBe(50)
+
+    const bizErr = claimOutcomeOf({ status: 200, ok: true, json: { error_code: 'BIZ.001', error_msg: 'activity ended' }, text: '' } as ControlResult)
+    expect(bizErr.ok).toBe(false)
+    expect(bizErr.state).toBe('failed')
+    expect(bizErr.message).toContain('activity ended')
+  })
+
+  it('loadOfficeAceCredits throws friendly relogin message without upstream call when STS expired and unrefreshable', async () => {
+    const expired = makeAccount('dead-sts', { expires: Date.now() - 60_000, refresh: '', dpopPrivateJwk: undefined })
+    await expect(loadOfficeAceCredits(expired)).rejects.toThrow('登录凭证已过期')
+  })
+
+  it('OfficeAceCreditCache separates accounts, dedupes single-flight, and honors invalidate', async () => {
+    let calls = 0
+    const cache = new OfficeAceCreditCache({
+      load: async (a) => {
+        calls += 1
+        await new Promise(r => setTimeout(r, 10))
+        return fakeSnapshot(a.uid === 'a' ? 111 : 222)
+      },
+    })
+    const a = makeAccount('a')
+    const b = makeAccount('b')
+    const [r1, r2] = await Promise.all([cache.get(a), cache.get(a)])
+    expect(calls).toBe(1)
+    expect(r1).toEqual(r2)
+    const rb = await cache.get(b)
+    expect(calls).toBe(2)
+    expect(rb.phase === 'ok' && rb.value.credits.total.remain).toBe(222)
+    cache.invalidate('a')
+    await cache.get(a)
+    expect(calls).toBe(3)
+    await cache.get(b)
+    expect(calls).toBe(3)
+  })
+})
+
+describe('officeace routes (isolated temp DSH_HOME)', () => {
+  it('status returns signed-in summary with models array, creditsByAccount and usage', async () => {
+    const acct = writeAndRead(makeAccount('u1', { label: '主力号' }))
+    const fc = fakeCache({ [officeAceAccountId(acct)]: { ok: fakeSnapshot(77) } })
+    const deps = baseDeps({ creditsCache: fc.cache })
+    const res = fakeRes()
+    await statusHandler(deps)(fakeReq('GET', '/api/officeace/status'), res as never)
+    expect(res.statusCode).toBe(200)
+    const body = JSON.parse(res.body)
+    expect(body.signedIn).toBe(true)
+    expect(body.models).toHaveLength(2)
+    expect(body.modelCount).toBe(2)
+    expect(body.models[0].ratio).toBe('x0.79')
+    expect(body.accounts[0].name).toBe('主力号')
+    expect(body.accounts[0].active).toBe(true)
+    expect(body.creditsByAccount[0].credits.credits.total.remain).toBe(77)
+    expect(body.credits.credits.total.remain).toBe(77)
+    expect(body.usage.today.requests).toBe(0)
+    expect(Array.isArray(body.usage.slots)).toBe(true)
+    expect(body.dock.credits).toBe(true)
+    expect(body.dock.autoClaim).toBe(false)
+  })
+
+  it('status falls back display name when label and userName empty', async () => {
+    writeAndRead(makeAccount('abcdef123456', { userName: '' }))
+    const res = fakeRes()
+    await statusHandler(baseDeps())(fakeReq('GET', '/api/officeace/status'), res as never)
+    const body = JSON.parse(res.body)
+    expect(body.accounts[0].name).toContain('abcdef12')
+  })
+
+  it('models rejects POST with 405', async () => {
+    const res = fakeRes()
+    await modelsHandler(baseDeps())(fakeReq('POST', '/api/officeace/models'), res as never)
+    expect(res.statusCode).toBe(405)
+  })
+
+  it('models-selection GET/POST roundtrips enabled list and [] means all', async () => {
+    const h = modelsSelectionHandler(baseDeps())
+    const getRes = fakeRes()
+    await h(fakeReq('GET', '/api/officeace/enabled-models'), getRes as never)
+    const initial = JSON.parse(getRes.body).selection
+    expect(initial.restricted).toBe(false)
+    expect(initial.choices.every((c: { enabled: boolean }) => c.enabled)).toBe(true)
+    expect(initial.choices[0].contextWindowDiscovered).toBe(131_072)
+
+    const postRes = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/enabled-models', { enabledModels: ['m1'] }), postRes as never)
+    expect(postRes.statusCode).toBe(200)
+    expect(readOfficeAceEnabledModels()).toEqual(['m1'])
+    const restricted = JSON.parse(postRes.body).selection
+    expect(restricted.restricted).toBe(true)
+    expect(restricted.choices[0].enabled).toBe(true)
+    expect(restricted.choices[1].enabled).toBe(false)
+
+    // 空数组 = 不限制 = 全部启用
+    const emptyRes = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/enabled-models', { enabledModels: [] }), emptyRes as never)
+    expect(JSON.parse(emptyRes.body).selection.restricted).toBe(false)
+    expect(readOfficeAceEnabledModels()).toEqual([])
+
+    // 跨源拒绝
+    const csrf = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/enabled-models', { enabledModels: ['m1'] }, { host: '127.0.0.1:3080', origin: 'https://evil.example' }), csrf as never)
+    expect(csrf.statusCode).toBe(403)
+  })
+
+  it('context-window and max-tokens overrides set and clear independently', async () => {
+    const ctxH = contextWindowHandler(baseDeps())
+    const maxH = maxTokensHandler(baseDeps())
+
+    const r1 = fakeRes()
+    await ctxH(fakeReq('POST', '/api/officeace/context-window', { id: 'm1', window: 196608 }), r1 as never)
+    let sel = JSON.parse(r1.body).selection
+    expect(sel.choices[0].contextWindowOverride).toBe(196608)
+    expect(sel.choices[0].contextWindow).toBe(196608)
+    expect(sel.choices[0].contextWindowDiscovered).toBe(131072)
+
+    const r2 = fakeRes()
+    await ctxH(fakeReq('POST', '/api/officeace/context-window', { id: 'm2', window: 32768 }), r2 as never)
+    expect(readOfficeAceSettings().contextWindowOverrides).toEqual({ m1: 196608, m2: 32768 })
+
+    const r3 = fakeRes()
+    await ctxH(fakeReq('POST', '/api/officeace/context-window', { id: 'm1', window: null }), r3 as never)
+    sel = JSON.parse(r3.body).selection
+    expect(sel.choices[0].contextWindowOverride).toBeUndefined()
+    expect(sel.choices[0].contextWindow).toBe(131072)
+    expect(sel.choices[1].contextWindowOverride).toBe(32768)
+
+    const r4 = fakeRes()
+    await maxH(fakeReq('POST', '/api/officeace/max-tokens', { id: 'm1', tokens: 65536 }), r4 as never)
+    expect(JSON.parse(r4.body).selection.choices[0].maxTokensOverride).toBe(65536)
+    expect(readOfficeAceSettings().maxTokensOverrides).toEqual({ m1: 65536 })
+
+    const bad = fakeRes()
+    await ctxH(fakeReq('POST', '/api/officeace/context-window', { id: 'm1', window: -5 }), bad as never)
+    expect(bad.statusCode).toBe(400)
+  })
+
+  it('claim route handles single outcome and batch results', async () => {
+    writeOfficeAceAccount(makeAccount('a'))
+    writeOfficeAceAccount(makeAccount('b', { enabled: false }), { activate: false })
+    const calls: string[] = []
+    const deps = baseDeps({
+      claimOne: async (acct) => {
+        calls.push(acct.uid)
+        if (acct.uid === 'b') return { ok: true, claimed: false, state: 'already', amount: 0, message: '' }
+        return { ok: true, claimed: true, state: 'claimed', amount: 50, message: '' }
+      },
+    })
+    const h = claimHandler(deps)
+
+    const single = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/claim', { id: 'b' }), single as never)
+    expect(single.statusCode).toBe(200)
+    expect(JSON.parse(single.body).state).toBe('already')
+    expect(calls).toEqual(['b'])
+
+    // 不带 id：只领启用账号 a（b 停用跳过），汇总 results
+    calls.length = 0
+    const all = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/claim', {}), all as never)
+    expect(calls).toEqual(['a'])
+    const allBody = JSON.parse(all.body)
+    expect(allBody.claimed).toBe(true)
+    expect(allBody.amount).toBe(50)
+    expect(allBody.results).toHaveLength(1)
+    expect(allBody.results[0].id).toBe('a')
+
+    const missing = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/claim', { id: 'ghost' }), missing as never)
+    expect(missing.statusCode).toBe(404)
+  })
+
+  it('accounts route switches active, toggles enabled, edits label and deletes', async () => {
+    writeOfficeAceAccount(makeAccount('a', { label: '原备注' }))
+    writeOfficeAceAccount(makeAccount('b'), { activate: false })
+    const fc = fakeCache()
+    const h = accountsHandler(baseDeps({ creditsCache: fc.cache }), new Map())
+
+    const sw = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/accounts', { action: 'switch', id: 'b' }), sw as never)
+    expect(sw.statusCode).toBe(200)
+    expect(readActiveOfficeAceId()).toBe('b')
+
+    const en = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/accounts', { id: 'a', enabled: false }), en as never)
+    expect(en.statusCode).toBe(200)
+    expect(readOfficeAceAccounts().find(a => a.uid === 'a')?.enabled).toBe(false)
+
+    const meta = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/accounts', { action: 'meta', id: 'a', label: '工作号' }), meta as never)
+    expect(meta.statusCode).toBe(200)
+    expect(readOfficeAceAccounts().find(a => a.uid === 'a')?.label).toBe('工作号')
+
+    const del = fakeRes()
+    await h(fakeReq('DELETE', '/api/officeace/accounts?id=b'), del as never)
+    expect(del.statusCode).toBe(200)
+    expect(readOfficeAceAccounts().map(a => a.uid)).toEqual(['a'])
+    expect(fc.invalidate).toHaveBeenCalledWith('b')
+  })
+
+  it('dock route persists display and autoclaim flags and rejects empty patch', async () => {
+    const refreshLocal = vi.fn()
+    const h = dockHandler({ refreshLocal })
+    const get0 = fakeRes()
+    await h(fakeReq('GET', '/api/officeace/dock'), get0 as never)
+    expect(JSON.parse(get0.body).dock.credits).toBe(true)
+
+    const post = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/dock', { credits: false, dock: { autoClaim: false } }), post as never)
+    expect(post.statusCode).toBe(200)
+    const body = JSON.parse(post.body)
+    expect(body.dock.credits).toBe(false)
+    expect(body.dock.autoClaim).toBe(false)
+    expect(refreshLocal).not.toHaveBeenCalled()
+
+    const empty = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/dock', {}), empty as never)
+    expect(empty.statusCode).toBe(400)
+  })
+
+  it('login + login-status: normal login activates, relogin preserves active and flags conflict', async () => {
+    writeOfficeAceAccount(makeAccount('u-a'))
+
+    // 1) 普通添加账号：登录成功后设为当前账号
+    const sessions = new Map()
+    let nextLogin = makeAccount('u-b')
+    const loginFn = vi.fn(async () => ({ url: 'https://auth.example/sess', promise: Promise.resolve(nextLogin) }))
+    const startH = loginStartHandler(baseDeps({ startLogin: loginFn }), sessions)
+    const statusH = loginStatusHandler(sessions)
+
+    const addRes = fakeRes()
+    await startH(fakeReq('POST', '/api/officeace/login', {}), addRes as never)
+    const addId = JSON.parse(addRes.body).sessionId as string
+    expect(addId).toBeTruthy()
+    await new Promise(r => setTimeout(r, 20))
+
+    const st1 = fakeRes()
+    await statusH(fakeReq('GET', `/api/officeace/login-status?id=${addId}`), st1 as never)
+    expect(JSON.parse(st1.body).status).toBe('ok')
+    expect(readActiveOfficeAceId()).toBe('u-b')
+
+    // 2) 重登 u-a（非当前 active）：不抢 active，conflict=false
+    nextLogin = makeAccount('u-a')
+    const reRes = fakeRes()
+    await startH(fakeReq('POST', '/api/officeace/login', { account: 'u-a' }), reRes as never)
+    await new Promise(r => setTimeout(r, 20))
+    const st2 = fakeRes()
+    await statusH(fakeReq('GET', `/api/officeace/login-status?id=${JSON.parse(reRes.body).sessionId}`), st2 as never)
+    const st2Body = JSON.parse(st2.body)
+    expect(st2Body.status).toBe('ok')
+    expect(st2Body.conflict).toBe(false)
+    expect(readActiveOfficeAceId()).toBe('u-b')
+    expect(readOfficeAceAccounts().map(a => a.uid).sort()).toEqual(['u-a', 'u-b'])
+
+    // 3) 重登 u-a 但登成了 u-c：conflict=true，u-c 作为新账号加入，active 仍是 u-b
+    nextLogin = makeAccount('u-c')
+    const conflictRes = fakeRes()
+    await startH(fakeReq('POST', '/api/officeace/login', { account: 'u-a' }), conflictRes as never)
+    await new Promise(r => setTimeout(r, 20))
+    const st3 = fakeRes()
+    await statusH(fakeReq('GET', `/api/officeace/login-status?id=${JSON.parse(conflictRes.body).sessionId}`), st3 as never)
+    const st3Body = JSON.parse(st3.body)
+    expect(st3Body.status).toBe('ok')
+    expect(st3Body.conflict).toBe(true)
+    expect(readActiveOfficeAceId()).toBe('u-b')
+    expect(readOfficeAceAccounts().map(a => a.uid).sort()).toEqual(['u-a', 'u-b', 'u-c'])
+
+    const unknown = fakeRes()
+    await statusH(fakeReq('GET', '/api/officeace/login-status?id=nope'), unknown as never)
+    expect(unknown.statusCode).toBe(404)
+    expect(JSON.parse(unknown.body).status).toBe('unknown')
+  })
+
+  it('credits and refresh-models routes work with injected cache/deps', async () => {
+    writeOfficeAceAccount(makeAccount('a'))
+    const res = fakeRes()
+    await creditsHandler(baseDeps())(fakeReq('GET', '/api/officeace/credits?force=1'), res as never)
+    expect(JSON.parse(res.body).signedIn).toBe(true)
+
+    const refreshModels = vi.fn(async () => {})
+    const rRes = fakeRes()
+    await refreshModelsHandler(baseDeps({ refreshModels }))(fakeReq('POST', '/api/officeace/refresh-models', {}), rRes as never)
+    expect(rRes.statusCode).toBe(200)
+    expect(refreshModels).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(rRes.body).models).toBe(2)
+  })
+
+  it('accounts add action starts login and activates new account on completion', async () => {
+    writeOfficeAceAccount(makeAccount('old'))
+    const startLogin = vi.fn(async () => ({ url: 'https://auth.example/add', promise: Promise.resolve(makeAccount('brand-new')) }))
+    const sessions = new Map()
+    const h = accountsHandler(baseDeps({ startLogin }), sessions)
+    const res = fakeRes()
+    await h(fakeReq('POST', '/api/officeace/accounts', { action: 'add' }), res as never)
+    expect(res.statusCode).toBe(200)
+    const body = JSON.parse(res.body)
+    expect(body.ok).toBe(true)
+    expect(body.url).toBe('https://auth.example/add')
+    await new Promise(r => setTimeout(r, 20))
+    expect(readOfficeAceAccounts().some(a => a.uid === 'brand-new')).toBe(true)
+    expect(readActiveOfficeAceId()).toBe('brand-new')
+  })
+})
+
+function writeAndRead(a: OfficeAceAccount): OfficeAceAccount {
+  writeOfficeAceAccount(a)
+  return a
+}
+
+describe('officeace shim failover & usage accounting', () => {
+  it('enforces bearer token, fails over 429 to next account, and records SSE usage under winning account', async () => {
+    const a1 = makeAccount('acc-one')
+    const a2 = makeAccount('acc-two')
+    writeOfficeAceAccount(a1) // active = acc-one
+    writeOfficeAceAccount(a2, { activate: false })
+
+    const realFetch = globalThis.fetch
+    const seenAuth: string[] = []
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      seenAuth.push(String(init?.headers && (init.headers as Record<string, string>).Authorization))
+      if (url.endsWith('/chat/completions')) {
+        // acc-one 上游 429（额度/限流），应触发换到 acc-two
+        const auth = String(init?.headers && (init.headers as Record<string, string>).Authorization)
+        if (auth === basicHeader(a1)) {
+          return new Response(JSON.stringify({ error: { message: 'rate limited' } }), { status: 429 })
+        }
+        const sse = [
+          'data: {"id":"c1","choices":[{"delta":{"content":"hi"}}]}\n\n',
+          'data: {"id":"c1","choices":[{"delta":{"content":"!"}}],"usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}\n\n',
+          'data: [DONE]\n\n',
+        ].join('')
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+
+    const shim = createOfficeAceShim({ getAccount: () => a1, logger: { warn: () => {} } })
+    try {
+      await shim.ready
+      const noAuth = await realFetch(`${shim.baseUrl()}/v1/models`)
+      expect(noAuth.status).toBe(401)
+
+      const res = await realFetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${shim.token()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      })
+      expect(res.status).toBe(200)
+      const text = await res.text()
+      expect(text).toContain('[DONE]')
+      expect(seenAuth.length).toBe(2)
+      expect(seenAuth[0]).toBe(basicHeader(a1))
+      expect(seenAuth[1]).toBe(basicHeader(a2))
+
+      const snap = await officeAceUsageSnapshot(tempHome)
+      expect(snap.today.requests).toBe(1)
+      expect(snap.today.totalTokens).toBe(150)
+      expect(snap.byAccountToday['acc-two']?.totalTokens).toBe(150)
+      expect(snap.byAccountToday['acc-one']?.requests ?? 0).toBe(0)
+      expect(snap.failuresToday.total).toBe(0)
+    } finally {
+      await shim.close()
+    }
+  })
+})
+
+function basicHeader(a: OfficeAceAccount): string {
+  return 'Basic ' + Buffer.from(`${a.appKey}:${a.appSecret}`).toString('base64')
+}
+
+describe('officeace unavailable model blacklist', () => {
+  it('isOfficeAceModelUnavailable keeps 429/5xx and generic 401 token errors', () => {
+    expect(isOfficeAceModelUnavailable(404, 'not found')).toBe(true)
+    expect(isOfficeAceModelUnavailable(401, 'ModelArts.81009: you do not have access to this model')).toBe(true)
+    expect(isOfficeAceModelUnavailable(400, 'model does not exist')).toBe(true)
+    expect(isOfficeAceModelUnavailable(429, 'rate limit 1 per minute')).toBe(false)
+    expect(isOfficeAceModelUnavailable(503, 'upstream busy')).toBe(false)
+    expect(isOfficeAceModelUnavailable(401, 'Invalid security token')).toBe(false)
+  })
+
+  it('persists marks/forget/clear and filters buildOfficeAceCatalog with 2-decimal ratios', () => {
+    markOfficeAceUnavailable([{ id: 'GLM-5.2-Router', reason: 'HTTP 404' }])
+    expect(readOfficeAceUnavailable()['glm-5.2-router']?.id).toBe('GLM-5.2-Router')
+    const catalog = buildOfficeAceCatalog(
+      [{ id: 'glm-5.2-router' }, { id: 'glm-5.2' }, { id: 'kimi-k3' }],
+      { 'glm-5.2': 0.7 },
+      {},
+    )
+    expect(catalog.map(m => m.id)).toEqual(['glm-5.2', 'kimi-k3'])
+    expect(catalog[0].ratio).toBe('x0.70')
+    expect(catalog[0].name).toContain('· x0.70')
+  })
+
+  it('testModelHandler auto-removes 404 model from choices and auto-restores when later probe succeeds', async () => {
+    writeAndRead(makeAccount('u-bl'))
+    let pool = [{ id: 'glm-5.3-flash', status: 'active' as const }, { id: 'dead-model-xyz', status: 'active' as const }]
+    const deps: OfficeAceRoutesDeps = {
+      models: () => buildOfficeAceCatalog(pool, {}, {}),
+      refreshLocal: () => { pool = [...pool] },
+    }
+    // refreshLocal rebuilds catalog from pool filtered by blacklist in real handler (register.ts); emulate here:
+    let effective = buildOfficeAceCatalog(pool, {}, {})
+    const liveDeps: OfficeAceRoutesDeps = {
+      ...deps,
+      models: () => effective,
+      refreshLocal: () => { effective = buildOfficeAceCatalog(pool, {}, {}) },
+      refreshModels: async () => { liveDeps.refreshLocal?.() },
+    }
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: { message: 'ModelArts.81009 model does not exist' } }), { status: 404 })))
+    const res404 = fakeRes()
+    await testModelHandler(liveDeps)(fakeReq('POST', '/api/officeace/test-model', { id: 'dead-model-xyz' }, { origin: 'http://localhost', host: 'localhost' }), res404 as never)
+    expect(JSON.parse(res404.body).unavailable).toBe(true)
+    expect(effective.map(m => m.id)).toEqual(['glm-5.3-flash'])
+
+    const selRes = fakeRes()
+    await modelsSelectionHandler(liveDeps)(fakeReq('GET', '/api/officeace/models-selection'), selRes as never)
+    const selBody = JSON.parse(selRes.body)
+    expect(selBody.choices.map((c: { id: string }) => c.id)).toEqual(['glm-5.3-flash'])
+    expect(selBody.unavailableCount).toBe(1)
+
+    // 恢复：先模拟手动测试重新打通（黑名单自动清除）
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), { status: 200 })))
+    const resOk = fakeRes()
+    await testModelHandler(liveDeps)(fakeReq('POST', '/api/officeace/test-model', { id: 'DEAD-MODEL-XYZ' }, { origin: 'http://localhost', host: 'localhost' }), resOk as never)
+    expect(JSON.parse(resOk.body).ok).toBe(true)
+    expect(Object.keys(readOfficeAceUnavailable())).toHaveLength(0)
+
+    // 再标一次后走 reset 接口一键恢复
+    markOfficeAceUnavailable([{ id: 'glm-5.3-flash', reason: 'manual' }])
+    const resetRes = fakeRes()
+    await unavailableModelsHandler(liveDeps)(fakeReq('POST', '/api/officeace/unavailable-models', { action: 'reset' }, { origin: 'http://localhost', host: 'localhost' }), resetRes as never)
+    const resetBody = JSON.parse(resetRes.body)
+    expect(resetBody.ok).toBe(true)
+    expect(resetBody.unavailableCount).toBe(0)
+    expect(resetBody.selection.choices.length).toBe(2)
+  })
+})

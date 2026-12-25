@@ -1,0 +1,1202 @@
+/**
+ * OfficeAce（华为云果办）设置卡片 —— A-lite 版：
+ * 直接复用码道卡片的样式表（`CodeArtsPluginCard.module.css`）、本地化词条、`t` 函数，
+ * 以及 `CardShared.tsx` 里的共享展示组件（账号卡外壳 / 积分额度块 / 模型行与窗口弹层 /
+ * 用量热力图与横条 / TabPanel / RepoLink），数据契约对齐 `/api/officeace/*` 路由。
+ *
+ * 与码道的差异（均来自果办上游本身的能力边界）：
+ *  - 无粘贴 Token、无排队、无并发槽位、无套餐外积分包购买链接；
+ *  - 账号启停 + 切换当前账号（`Switch` 启用 + `⋯` 菜单切 active / 重登 / 删号）；
+ *  - 额度「套餐到期」标的是套餐有效期 `periodEnd`（不是每日重置），另有「临期积分」提示；
+ *  - 每日自动签到默认关闭（与码道一致）。
+ *
+ * @module dsh-codearts/client/OfficeAceCard
+ */
+
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import type { Dispatch, SetStateAction } from 'react'
+import { Button, Checkbox, SegmentedTabs, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { SegmentedTab, StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { CodeArtsCreditSnapshot, CodeArtsWebUsage } from '../web-status.ts'
+import { CODEARTS_VERSION } from '../version.ts'
+import {
+  AccountCardView,
+  CLAIM_ALL,
+  ModelChoiceRow,
+  RepoLink,
+  TabPanel,
+  UsageSection,
+  claimMessagesOf,
+  formatClock,
+  formatStored,
+  outputDisplayText,
+} from './CardShared.tsx'
+import type { CardTab, ClaimResponse, ModelChoice, ModelSelectionDoc, ModelTestResult, Translate } from './CardShared.tsx'
+import { OFFICEACE_DOCK_REFRESH_EVENT } from './OfficeAceCreditDock.tsx'
+import styles from './CodeArtsPluginCard.module.css'
+
+/** 果办官方门户（纯字符串常量，避免从后端 credits.ts 引入 node:fs）。 */
+const OFFICEACE_PORTAL_URL = 'https://agentarts.huaweicloud.com/'
+
+const STATUS_API = '/api/officeace/status'
+const ENABLED_MODELS_API = '/api/officeace/enabled-models'
+const REFRESH_MODELS_API = '/api/officeace/refresh-models'
+const TEST_MODEL_API = '/api/officeace/test-model'
+const CONTEXT_WINDOW_API = '/api/officeace/context-window'
+const MAX_TOKENS_API = '/api/officeace/max-tokens'
+const LOGIN_API = '/api/officeace/login'
+const LOGIN_STATUS_API = '/api/officeace/login-status'
+const CLAIM_API = '/api/officeace/claim'
+const ACCOUNTS_API = '/api/officeace/accounts'
+const DOCK_API = '/api/officeace/dock'
+const UNAVAILABLE_API = '/api/officeace/unavailable-models'
+
+interface OfficeAceAccountRow {
+  id: string
+  name: string
+  userName?: string
+  label?: string
+  active: boolean
+  enabled: boolean
+  baseUrl?: string
+  expiresAt?: number
+  storedAt?: number
+}
+
+type OfficeAceSnapshot = CodeArtsCreditSnapshot & {
+  expiringAt?: number
+  planExpireAt?: number
+}
+
+interface OfficeAceCreditEntry {
+  id: string
+  credits?: OfficeAceSnapshot
+  creditsError?: string
+}
+
+interface OfficeAceDockState {
+  credits: boolean
+  modelDetail: boolean
+  autoClaim: boolean
+  writable: boolean
+}
+
+interface OfficeAceAutoclaimSummary {
+  date?: string
+  ok?: boolean
+  at?: number
+  message?: string
+  accounts?: Record<string, { date: string; ok: boolean; at: number; message?: string }>
+}
+
+interface OfficeAceStatus {
+  signedIn: boolean
+  status: string
+  active: string | null
+  uid?: string
+  userName?: string
+  models?: readonly { id: string; name: string; ratio?: string }[]
+  modelCount?: number
+  expiresAt?: number
+  storedAt?: number
+  lastAutoClaim?: OfficeAceAutoclaimSummary | null
+  showDock?: boolean
+  modelDetail?: boolean
+  autoClaim?: boolean
+  dock?: Partial<OfficeAceDockState> & { queue?: boolean; sidebar?: boolean }
+  writable?: boolean
+  accounts?: OfficeAceAccountRow[]
+  creditsByAccount?: OfficeAceCreditEntry[]
+  credits?: OfficeAceSnapshot
+  creditsError?: string
+  usage?: CodeArtsWebUsage
+}
+
+type StatusPhase = 'loading' | 'ok' | 'failed'
+
+const oaLastTestResults: Record<string, ModelTestResult> = {}
+
+function formatExpireShort(ts: number | undefined): string {
+  if (ts === undefined || !Number.isFinite(ts)) return ''
+  try {
+    const d = new Date(ts)
+    const p = (n: number): string => String(n).padStart(2, '0')
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  } catch {
+    return ''
+  }
+}
+
+function dockStateOf(status: OfficeAceStatus | null): OfficeAceDockState {
+  return {
+    credits: status?.dock?.credits ?? status?.showDock ?? true,
+    modelDetail: status?.dock?.modelDetail ?? status?.modelDetail ?? true,
+    autoClaim: status?.dock?.autoClaim ?? status?.autoClaim ?? false,
+    writable: status?.writable !== false,
+  }
+}
+
+function usageOrEmpty(usage: CodeArtsWebUsage | undefined): CodeArtsWebUsage {
+  const emptyTotals = { requests: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+  return {
+    today: usage?.today ?? emptyTotals,
+    allTime: usage?.allTime ?? emptyTotals,
+    last30: usage?.last30 ?? emptyTotals,
+    byModelToday: usage?.byModelToday ?? [],
+    byAccountToday: usage?.byAccountToday ?? {},
+    days: usage?.days ?? 0,
+    recentDays: usage?.recentDays ?? [],
+    todayByHour: usage?.todayByHour ?? [],
+    failuresToday: usage?.failuresToday ?? { total: 0, byKind: {} },
+    failuresByAccountToday: usage?.failuresByAccountToday ?? {},
+    latencyToday: usage?.latencyToday ?? { samples: 0, overflow: false },
+    slots: [],
+  } as unknown as CodeArtsWebUsage
+}
+
+export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
+  const [status, setStatus] = useState<OfficeAceStatus | null>(null)
+  const [statusPhase, setStatusPhase] = useState<StatusPhase>('loading')
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+
+  const [loginUrl, setLoginUrl] = useState<string | null>(null)
+  const [loginPending, setLoginPending] = useState(false)
+  const [reloginId, setReloginId] = useState<string | null>(null)
+  const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  const [selection, setSelection] = useState<ModelSelectionDoc['selection'] | null>(null)
+  const [draft, setDraft] = useState<string[]>([])
+  const [savingModels, setSavingModels] = useState(false)
+  const [savedModels, setSavedModels] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [refreshMsg, setRefreshMsg] = useState<string | null>(null)
+  const [modelError, setModelError] = useState<string | null>(null)
+
+  const [windowOpenFor, setWindowOpenFor] = useState<string | null>(null)
+  const [windowDrafts, setWindowDrafts] = useState<Record<string, string>>({})
+  const [outputDrafts, setOutputDrafts] = useState<Record<string, string>>({})
+  const [windowSaving, setWindowSaving] = useState<string | null>(null)
+  const [outputSaving, setOutputSaving] = useState<string | null>(null)
+  const [windowError, setWindowError] = useState<string | null>(null)
+  const windowCommitInFlight = useRef<Set<string>>(new Set())
+  const outputCommitInFlight = useRef<Set<string>>(new Set())
+
+  const [testingId, setTestingId] = useState<string | null>(null)
+  const [auditingModels, setAuditingModels] = useState(false)
+  const [auditMsg, setAuditMsg] = useState<string | null>(null)
+  const [unavailableCount, setUnavailableCount] = useState(0)
+  const [restoringModels, setRestoringModels] = useState(false)
+  const [testResults, setTestResults] = useState<Record<string, ModelTestResult>>(() => ({ ...oaLastTestResults }))
+
+  const [claimingId, setClaimingId] = useState<string | null>(null)
+  const [claimResults, setClaimResults] = useState<Record<string, string>>({})
+  const [claimedIds, setClaimedIds] = useState<Record<string, boolean>>({})
+  const [flagBusy, setFlagBusy] = useState<string | null>(null)
+  const [accountMenuFor, setAccountMenuFor] = useState<string | null>(null)
+
+  const [dockState, setDockState] = useState<OfficeAceDockState>(() => dockStateOf(null))
+  const [dockSavingKeys, setDockSavingKeys] = useState<Set<string>>(new Set())
+  const [dockError, setDockError] = useState<string | null>(null)
+
+  const [tab, setTab] = useState<CardTab>('accounts')
+  const reactId = useId()
+  const tabId = (key: CardTab): string => `officeace-tab-${key}-${reactId}`
+  const panelId = (key: CardTab): string => `officeace-panel-${key}-${reactId}`
+
+  const stopPolling = useCallback((): void => {
+    if (pollTimer.current !== null) {
+      clearInterval(pollTimer.current)
+      pollTimer.current = null
+    }
+  }, [])
+
+  useEffect(() => stopPolling, [stopPolling])
+
+  // 菜单 / 窗口弹层点外部收起（与码道同一套 data-* 标记规则）
+  useEffect(() => {
+    if (accountMenuFor === null) return
+    function onPointerDown(event: MouseEvent): void {
+      const target = event.target
+      if (target instanceof Element && target.closest('[data-account-menu]') !== null) return
+      setAccountMenuFor(null)
+    }
+    function onKeyDown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') setAccountMenuFor(null)
+    }
+    document.addEventListener('click', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('click', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [accountMenuFor])
+
+  const loadSelection = useCallback(async (): Promise<void> => {
+    try {
+      const res = await fetch(ENABLED_MODELS_API, { headers: { Accept: 'application/json' } })
+      if (!res.ok) return
+      const data = (await res.json()) as ModelSelectionDoc & { selection?: ModelSelectionDoc['selection']; unavailableCount?: number }
+      if (typeof data.unavailableCount === 'number') setUnavailableCount(data.unavailableCount)
+      const sel = data.selection
+      if (sel !== undefined && Array.isArray(sel.choices)) {
+        setSelection(sel)
+        setDraft(sel.choices.filter(c => c.enabled).map(c => c.id))
+        setSavedModels(true)
+      }
+    } catch {
+      /* 模型清单暂时读不到不影响账号页 */
+    }
+  }, [])
+
+  const refresh = useCallback(async (force = false): Promise<void> => {
+    try {
+      const res = await fetch(force ? `${STATUS_API}?force=1` : STATUS_API, { headers: { Accept: 'application/json' } })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const data = (await res.json()) as OfficeAceStatus
+      setStatus(data)
+      setDockState(dockStateOf(data))
+      setStatusPhase('ok')
+      setLoadError(null)
+    } catch (error) {
+      setStatusPhase('failed')
+      setLoadError(error instanceof Error ? error.message : String(error))
+    }
+  }, [])
+
+  useEffect(() => {
+    void refresh(false)
+    void loadSelection()
+  }, [refresh, loadSelection])
+
+  // 积分 / 用量本地账本定期刷新（只读缓存，不触发上游 force）
+  useEffect(() => {
+    const timer = window.setInterval(() => void refresh(false), 60_000)
+    return () => window.clearInterval(timer)
+  }, [refresh])
+
+  // 收起窗口弹层前先提交尚未落库的草稿
+  const closeWindow = useCallback((): void => {
+    const id = windowOpenFor
+    setWindowOpenFor(null)
+    if (id === null) return
+    const choice = (selection?.choices ?? []).find(entry => entry.id === id)
+    if (choice === undefined) return
+    const winDraft = windowDrafts[id]
+    if (winDraft !== undefined) void commitWindow(choice, winDraft)
+    const outDraft = outputDrafts[id]
+    if (outDraft !== undefined) void commitOutput(choice, outDraft)
+  }, [windowOpenFor, selection, windowDrafts, outputDrafts])
+
+  useEffect(() => {
+    if (windowOpenFor === null) return
+    function onPointerDown(event: MouseEvent): void {
+      const target = event.target
+      if (target instanceof Element && target.closest('[data-window-anchor]') !== null) return
+      closeWindow()
+    }
+    document.addEventListener('click', onPointerDown)
+    return () => document.removeEventListener('click', onPointerDown)
+  }, [windowOpenFor, closeWindow])
+
+  async function startOAuthLogin(targetId?: string): Promise<void> {
+    setBusy(true)
+    setMsg(null)
+    setLoginPending(true)
+    if (targetId !== undefined) setReloginId(targetId)
+    const finish = (): void => {
+      stopPolling()
+      setLoginUrl(null)
+      setLoginPending(false)
+      setReloginId(null)
+    }
+    try {
+      const res = await fetch(LOGIN_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(targetId === undefined ? {} : { account: targetId }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string; id?: string; sessionId?: string }
+      if (!res.ok || typeof data.url !== 'string') {
+        setMsg(data.error ?? `HTTP ${res.status}`)
+        finish()
+        return
+      }
+      setLoginUrl(data.url)
+      if (typeof window !== 'undefined') window.open(data.url, '_blank')
+      const sessionId = String(data.sessionId ?? data.id ?? '')
+      const startedAt = Date.now()
+      stopPolling()
+      pollTimer.current = setInterval(() => {
+        void (async (): Promise<void> => {
+          if (Date.now() - startedAt > 5 * 60_000) {
+            finish()
+            setMsg(t('loginFailed'))
+            return
+          }
+          try {
+            const r = await fetch(`${LOGIN_STATUS_API}?id=${encodeURIComponent(sessionId)}`, {
+              headers: { Accept: 'application/json' },
+            })
+            const st = (await r.json().catch(() => ({ status: 'pending' }))) as {
+              status?: string
+              error?: string
+              conflict?: boolean
+            }
+            if (r.status === 404 || st.status === 'unknown') {
+              finish()
+              await refresh(false)
+              await loadSelection()
+              return
+            }
+            if (st.status === 'ok') {
+              finish()
+              if (st.conflict === true) setMsg(t('reloginOtherAccount'))
+              await refresh(false)
+              await loadSelection()
+              return
+            }
+            if (st.status === 'error') {
+              finish()
+              setMsg(typeof st.error === 'string' && st.error !== '' ? st.error : t('loginFailed'))
+            }
+          } catch {
+            /* 单次轮询网络抖动忽略，下个周期再试 */
+          }
+        })()
+      }, 2000)
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : String(error))
+      finish()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function postJson(url: string, body: unknown, method = 'POST'): Promise<Response> {
+    return fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+    })
+  }
+
+  async function setAccountEnabled(id: string, enabled: boolean): Promise<void> {
+    setFlagBusy(id)
+    setMsg(null)
+    try {
+      const res = await postJson(ACCOUNTS_API, { id, enabled })
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        throw new Error(data.error ?? `HTTP ${res.status}`)
+      }
+      await refresh(false)
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : String(error))
+    } finally {
+      setFlagBusy(null)
+    }
+  }
+
+  async function switchActiveAccount(id: string): Promise<void> {
+    setFlagBusy(id)
+    setMsg(null)
+    try {
+      const res = await postJson(ACCOUNTS_API, { id, action: 'switch' })
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        throw new Error(data.error ?? `HTTP ${res.status}`)
+      }
+      await refresh(true)
+      await loadSelection()
+      // 后端切号后后台重拉倍率，2 秒后再同步一次最新目录
+      setTimeout(() => {
+        void refresh(false)
+        void loadSelection()
+      }, 2000)
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : String(error))
+    } finally {
+      setFlagBusy(null)
+    }
+  }
+
+  async function removeAccount(id: string): Promise<void> {
+    setBusy(true)
+    setMsg(null)
+    try {
+      const res = await fetch(`${ACCOUNTS_API}?id=${encodeURIComponent(id)}`, { method: 'DELETE' })
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        throw new Error(data.error ?? `HTTP ${res.status}`)
+      }
+      await refresh(true)
+      await loadSelection()
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function claim(targetId?: string): Promise<void> {
+    const key = targetId ?? CLAIM_ALL
+    setClaimingId(key)
+    try {
+      const res = await postJson(CLAIM_API, targetId === undefined ? {} : { id: targetId })
+      const data = (await res.json().catch(() => ({}))) as ClaimResponse
+      if (!res.ok && targetId === undefined) {
+        setMsg(data.message ?? `HTTP ${res.status}`)
+      }
+      const accountIds = (status?.accounts ?? []).map(a => a.id)
+      const messages = claimMessagesOf(data, targetId === undefined ? accountIds : [targetId], t)
+      setClaimResults(prev => ({ ...prev, ...messages }))
+      const updates: Record<string, boolean> = {}
+      for (const result of data.results ?? []) {
+        if (result.id === undefined) continue
+        if (result.claimed === true || result.state === 'already') updates[result.id] = true
+      }
+      if (targetId !== undefined && (data.claimed === true || data.state === 'already')) updates[targetId] = true
+      setClaimedIds(prev => ({ ...prev, ...updates }))
+      await refresh(false)
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : String(error))
+    } finally {
+      setClaimingId(null)
+    }
+  }
+
+  // ---- 模型勾选与窗口/输出上限 ----
+  const all = selection?.choices.length ?? 0
+  const wire = draft.length === all ? [] : draft
+  const savedIds = selection?.choices.filter(c => c.enabled).map(c => c.id) ?? []
+  const dirty = savedIds.length !== draft.length || savedIds.some(id => !draft.includes(id))
+
+  function setModel(id: string, on: boolean): void {
+    setSavedModels(false)
+    setModelError(null)
+    setDraft(current => (on ? [...current, id] : current.filter(e => e !== id)))
+  }
+
+  async function saveModels(): Promise<void> {
+    // [] 在语义上等于「全部启用」，0 个勾选时不允许直接落盘。
+    if (draft.length === 0) {
+      setModelError(t('oaKeepOneModel'))
+      return
+    }
+    setSavingModels(true)
+    setModelError(null)
+    try {
+      const res = await postJson(ENABLED_MODELS_API, { enabledModels: wire })
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        throw new Error(data.error ?? `HTTP ${res.status}`)
+      }
+      const data = (await res.json()) as ModelSelectionDoc
+      setSelection(data.selection)
+      setDraft(data.selection.choices.filter(c => c.enabled).map(c => c.id))
+      setSavedModels(true)
+    } catch (error) {
+      setModelError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingModels(false)
+    }
+  }
+
+  async function refreshCatalog(): Promise<void> {
+    setRefreshing(true)
+    setRefreshMsg(null)
+    try {
+      const res = await postJson(REFRESH_MODELS_API, {})
+      const data = (await res.json().catch(() => ({}))) as { selection?: ModelSelectionDoc['selection']; models?: number; message?: string; error?: string; unavailableCount?: number }
+      if (!res.ok) throw new Error(data.message ?? data.error ?? `HTTP ${res.status}`)
+      if (typeof data.unavailableCount === 'number') setUnavailableCount(data.unavailableCount)
+      if (data.selection !== undefined) {
+        setSelection(data.selection)
+        setDraft(data.selection.choices.filter(c => c.enabled).map(c => c.id))
+        setSavedModels(true)
+      }
+      setRefreshMsg(t('oaRefreshed', { n: data.models ?? data.selection?.choices.length ?? 0 }))
+    } catch (error) {
+      setRefreshMsg(t('refreshFailed', { message: error instanceof Error ? error.message : String(error) }))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  function clearDraftOf(setter: Dispatch<SetStateAction<Record<string, string>>>, id: string): void {
+    setter(current => {
+      if (!(id in current)) return current
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
+  }
+
+  async function commitWindow(choice: ModelChoice, raw: string): Promise<void> {
+    if (windowCommitInFlight.current.has(choice.id)) return
+    const base = choice.contextWindowDiscovered ?? choice.contextWindow
+    const text = raw.trim()
+    let target: number | null = null
+    if (text !== '') {
+      const parsed = Math.floor(Number(text))
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        clearDraftOf(setWindowDrafts, choice.id)
+        return
+      }
+      target = base !== undefined && parsed === base ? null : parsed
+    }
+    const before = choice.contextWindowOverride ?? null
+    if (target === before) {
+      clearDraftOf(setWindowDrafts, choice.id)
+      return
+    }
+    windowCommitInFlight.current.add(choice.id)
+    setWindowSaving(choice.id)
+    setWindowError(null)
+    try {
+      const res = await postJson(CONTEXT_WINDOW_API, { id: choice.id, window: target })
+      const data = (await res.json().catch(() => null)) as (ModelSelectionDoc & { error?: string }) | null
+      if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`)
+      if (data !== null && data.selection !== undefined) setSelection(data.selection)
+    } catch (error) {
+      setWindowError(error instanceof Error ? error.message : String(error))
+    } finally {
+      clearDraftOf(setWindowDrafts, choice.id)
+      windowCommitInFlight.current.delete(choice.id)
+      setWindowSaving(null)
+    }
+  }
+
+  async function commitOutput(choice: ModelChoice, raw: string): Promise<void> {
+    if (outputCommitInFlight.current.has(choice.id)) return
+    const base = choice.maxTokensDiscovered ?? choice.maxTokens
+    const text = raw.trim()
+    let target: number | null = null
+    if (text !== '') {
+      const parsed = Math.floor(Number(text))
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        clearDraftOf(setOutputDrafts, choice.id)
+        return
+      }
+      target = base !== undefined && parsed === base ? null : parsed
+    }
+    const before = choice.maxTokensOverride ?? null
+    if (target === before) {
+      clearDraftOf(setOutputDrafts, choice.id)
+      return
+    }
+    outputCommitInFlight.current.add(choice.id)
+    setOutputSaving(choice.id)
+    setWindowError(null)
+    try {
+      const res = await postJson(MAX_TOKENS_API, { id: choice.id, tokens: target })
+      const data = (await res.json().catch(() => null)) as (ModelSelectionDoc & { error?: string }) | null
+      if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`)
+      if (data !== null && data.selection !== undefined) setSelection(data.selection)
+    } catch (error) {
+      setWindowError(error instanceof Error ? error.message : String(error))
+    } finally {
+      clearDraftOf(setOutputDrafts, choice.id)
+      outputCommitInFlight.current.delete(choice.id)
+      setOutputSaving(null)
+    }
+  }
+
+  function recordTest(id: string, result: ModelTestResult): void {
+    oaLastTestResults[id] = result
+    setTestResults(current => ({ ...current, [id]: result }))
+  }
+
+  async function testModel(id: string): Promise<void> {
+    setTestingId(id)
+    delete oaLastTestResults[id]
+    setTestResults(current => {
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
+    try {
+      const res = await postJson(TEST_MODEL_API, { id })
+      const data = (await res.json().catch(() => null)) as { ok?: boolean; message?: string; ms?: number } | null
+      if (!res.ok) throw new Error(data?.message ?? `HTTP ${res.status}`)
+      recordTest(id, { ok: data?.ok === true, message: data?.message ?? '', ...(data?.ms === undefined ? {} : { ms: data.ms }) })
+    } catch (error) {
+      recordTest(id, { ok: false, message: error instanceof Error ? error.message : String(error) })
+    } finally {
+      setTestingId(null)
+    }
+  }
+
+  /**
+   * 批量实测网关返回的「active」模型：明确 404/401 的由后端直接写入持久化不可用黑名单并刷新目录，
+   * 实测结束后重读选择集，这些型号从卡片列表和模型选择器里一并消失（429/超时不误杀）。
+   */
+  async function auditModels(): Promise<void> {
+    if (selection === null || auditingModels || selection.choices.length === 0) return
+    setAuditingModels(true)
+    setAuditMsg(null)
+    setModelError(null)
+    const targets = [...selection.choices]
+    let okCount = 0
+    let deadCount = 0
+    try {
+      // 串行逐测，避免并发触发上游每分钟限流造成误报
+      for (const choice of targets) {
+        setTestingId(choice.id)
+        try {
+          const res = await postJson(TEST_MODEL_API, { id: choice.id })
+          const data = (await res.json().catch(() => null)) as { ok?: boolean; message?: string; ms?: number; unavailable?: boolean } | null
+          const message = data?.message ?? (res.ok ? '' : `HTTP ${res.status}`)
+          const ok = res.ok && data?.ok === true
+          recordTest(choice.id, { ok, message, ...(data?.ms === undefined ? {} : { ms: data.ms }) })
+          if (ok) okCount += 1
+          else if (data?.unavailable === true || (res.ok && /HTTP (401|404)|does not exist|does not have access|ModelArts\.81009/i.test(message))) deadCount += 1
+        } catch (error) {
+          recordTest(choice.id, { ok: false, message: error instanceof Error ? error.message : String(error) })
+        }
+      }
+      await loadSelection()
+      await refresh(false)
+      setAuditMsg(t('oaAuditDone', { ok: okCount, dead: deadCount }))
+    } finally {
+      setTestingId(null)
+      setAuditingModels(false)
+    }
+  }
+
+  async function restoreUnavailableModels(): Promise<void> {
+    if (restoringModels) return
+    setRestoringModels(true)
+    setModelError(null)
+    try {
+      const res = await postJson(UNAVAILABLE_API, { action: 'reset' })
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        message?: string
+        error?: string
+        selection?: ModelSelectionDoc['selection']
+        unavailableCount?: number
+      }
+      if (!res.ok || !data.ok) throw new Error(data.message ?? data.error ?? `HTTP ${res.status}`)
+      if (data.selection !== undefined) {
+        setSelection(data.selection)
+        setDraft(data.selection.choices.filter(c => c.enabled).map(c => c.id))
+        setSavedModels(true)
+      }
+      setUnavailableCount(typeof data.unavailableCount === 'number' ? data.unavailableCount : 0)
+      setRefreshMsg(t('oaRestoreDone'))
+      void refresh(false)
+    } catch (error) {
+      setModelError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setRestoringModels(false)
+    }
+  }
+
+  type OfficeAceDockToggleKey = 'credits' | 'modelDetail' | 'autoClaim'
+
+  async function toggleDock(key: OfficeAceDockToggleKey, on: boolean): Promise<void> {
+    setDockState(prev => ({ ...prev, [key]: on }))
+    setDockSavingKeys(prev => new Set(prev).add(key))
+    setDockError(null)
+    try {
+      const body: Record<string, boolean> = key === 'credits' ? { credits: on } : { [key]: on }
+      const res = await postJson(DOCK_API, body)
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string
+        dock?: Partial<OfficeAceDockState>
+      }
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`)
+      if (data.dock !== undefined) {
+        const nextDock = data.dock
+        setDockState(prev => ({
+          ...prev,
+          ...nextDock,
+          credits: nextDock.credits ?? on,
+        }))
+      }
+      // 通知底部/工具行果办积分条立即重读 flags（不碰码道全局 dock-store）
+      window.dispatchEvent(new CustomEvent(OFFICEACE_DOCK_REFRESH_EVENT))
+    } catch (error) {
+      setDockError(error instanceof Error ? error.message : String(error))
+      await refresh(false)
+    } finally {
+      setDockSavingKeys(prev => {
+        const next = new Set(prev)
+        next.delete(key)
+        return next
+      })
+    }
+  }
+
+  const signedIn = status?.status === 'signed-in' || (status?.signedIn === true && (status?.accounts?.length ?? 0) > 0)
+  const expired = status?.status === 'expired'
+  const loading = statusPhase === 'loading'
+  const failed = statusPhase === 'failed' && status === null
+  const accounts = status?.accounts ?? []
+
+  const dotState: StateDotState = !loading && signedIn ? 'done' : !loading && expired ? 'warning' : 'idle'
+  const statusText = loading
+    ? t('statusLoading')
+    : failed
+      ? t('statusUnavailable')
+      : signedIn
+        ? t('statusSignedIn')
+        : expired
+          ? t('statusExpired')
+          : t('statusSignedOut')
+  const meta = status?.storedAt !== undefined ? t('storedMetaNoLabel', { time: formatStored(status.storedAt) }) : ''
+  const descText = loading ? t('descLoading') : failed ? null : signedIn ? t('oaDescSignedIn') : t('oaDescSignedOut')
+
+  const creditFor = (id: string): OfficeAceCreditEntry | undefined => {
+    const entries = status?.creditsByAccount ?? []
+    const entry = entries.find(item => item.id === id)
+    if (entry !== undefined) return entry
+    if (entries.length === 0 && accounts.length === 1 && (status?.credits !== undefined || status?.creditsError !== undefined)) {
+      return { id, ...(status.credits === undefined ? {} : { credits: status.credits }), ...(status.creditsError === undefined ? {} : { creditsError: status.creditsError }) }
+    }
+    return undefined
+  }
+
+  const tabItems: Record<CardTab, SegmentedTab<CardTab>> = {
+    accounts: {
+      value: 'accounts',
+      label: t('tabAccounts', { n: accounts.length }),
+      id: tabId('accounts'),
+      panelId: panelId('accounts'),
+    },
+    models: {
+      value: 'models',
+      label: t('tabModels', { n: draft.length, total: all }),
+      id: tabId('models'),
+      panelId: panelId('models'),
+    },
+    usage: {
+      value: 'usage',
+      label: t('tabUsage'),
+      id: tabId('usage'),
+      panelId: panelId('usage'),
+    },
+    display: {
+      value: 'display',
+      label: t('tabDisplay'),
+      id: tabId('display'),
+      panelId: panelId('display'),
+    },
+  }
+  const tabs: readonly [SegmentedTab<CardTab>, ...SegmentedTab<CardTab>[]] = [
+    tabItems.accounts, tabItems.models, tabItems.usage, tabItems.display,
+  ]
+  const activeTab: CardTab = tabs.some(item => item.value === tab) ? tab : 'accounts'
+
+  const accountLineOf = (account: OfficeAceAccountRow): string => {
+    const parts: string[] = []
+    const stored = formatStored(account.storedAt)
+    if (stored !== '') parts.push(t('accountStored', { time: stored }))
+    const exp = account.expiresAt
+    if (typeof exp === 'number' && Number.isFinite(exp) && exp > 0) {
+      parts.push(exp <= Date.now() ? t('accountExpired', { time: formatStored(exp) }) : t('accountExpires', { time: formatStored(exp) }))
+    }
+    return parts.join(' · ')
+  }
+
+  return (
+    <div className={styles.card}>
+      <div className={styles.header}>
+        <div className={styles.headText}>
+          <span className={styles.nameRow}>
+            <span className={styles.name}>{t('oaCardTitle')}</span>
+            <span className={styles.version}>v{CODEARTS_VERSION}</span>
+          </span>
+          <span className={styles.statusLine}>
+            <StateDot state={dotState} />
+            {statusText}
+          </span>
+          {meta !== '' && <span className={styles.meta}>{meta}</span>}
+          {descText !== null && <span className={styles.desc}>{descText}</span>}
+        </div>
+        <div className={styles.headerAside}>
+          <RepoLink t={t} />
+          <Button variant="outline" size="sm" disabled={busy || loading} onClick={() => { void refresh(true); void loadSelection() }}>
+            {t('refresh')}
+          </Button>
+        </div>
+      </div>
+
+      <div className={styles.body}>
+        {failed ? (
+          <div className={styles.section}>
+            <p className={styles.error}>{t('loadFailed', { message: loadError ?? '' })}</p>
+            <div className={styles.actions}>
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => void refresh(true)}>
+                {t('retry')}
+              </Button>
+            </div>
+          </div>
+        ) : loading ? (
+          <div className={styles.skeleton} aria-busy="true" aria-label={t('statusLoading')}>
+            <span className={styles.skeletonRow} />
+            <span className={styles.skeletonRow} />
+            <span className={styles.skeletonRow} />
+          </div>
+        ) : signedIn ? (
+          <>
+            <SegmentedTabs
+              size="sm"
+              className={styles.tabs}
+              items={tabs}
+              value={activeTab}
+              onChange={(value) => setTab(value as CardTab)}
+              label={t('tabsLabel')}
+            />
+
+            <TabPanel id={panelId('accounts')} labelledBy={tabId('accounts')} active={activeTab === 'accounts'}>
+              <div className={styles.section}>
+                <div className={`${styles.listHead} ${styles.listHeadEnd}`}>
+                  <span className={styles.listOps}>
+                    <Button variant="primary" size="sm" disabled={busy || loginPending} onClick={() => void startOAuthLogin()}>
+                      {loginPending && reloginId === null ? t('signingIn') : t('addAccount')}
+                    </Button>
+                  </span>
+                </div>
+
+                {loginUrl !== null && (
+                  <p className={styles.hint}>
+                    {t('openManually')}{' '}
+                    <a className={styles.link} href={loginUrl} target="_blank" rel="noreferrer">{loginUrl}</a>
+                  </p>
+                )}
+
+                <div className={styles.accList}>
+                  {accounts.map((account, accountIndex) => {
+                    const credit = creditFor(account.id)
+                    const snapshot = credit?.credits
+                    const c = snapshot?.credits
+                    const planExpireAt = snapshot?.planExpireAt
+                    const expiringAt = snapshot?.expiringAt
+                    const claimedToday = claimedIds[account.id] === true || snapshot?.welfare?.claimedToday === true
+                    return (
+                      <AccountCardView
+                        key={account.id}
+                        index={accountIndex}
+                        name={account.name || account.id}
+                        titleTags={account.active ? <Tag tone="success">{t('oaCurrentAccount')}</Tag> : undefined}
+                        planName={c?.planName}
+                        preciseCredits
+                        switchChecked={account.enabled}
+                        switchDisabled={busy || flagBusy === account.id}
+                        onSwitch={next => void setAccountEnabled(account.id, next)}
+                        credit={credit}
+                        todayRequests={status?.usage?.byAccountToday?.[account.id]?.requests ?? 0}
+                        todayFailures={status?.usage?.failuresByAccountToday?.[account.id] ?? 0}
+                        kvExtra={
+                          !account.active ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={busy || flagBusy === account.id}
+                              onClick={() => void switchActiveAccount(account.id)}
+                            >
+                              {t('oaMakeActive')}
+                            </Button>
+                          ) : undefined
+                        }
+                        claiming={claimingId === account.id || claimingId === CLAIM_ALL}
+                        claimedToday={claimedToday}
+                        onClaim={() => void claim(account.id)}
+                        accountLine={accountLineOf(account)}
+                        claimResult={claimResults[account.id]}
+                        formatPeriod={date => t('oaPlanExpire', { date: planExpireAt !== undefined ? formatStored(planExpireAt).split(' ')[0] : date })}
+                        extraQuotaMeta={
+                          (c?.total.expiring ?? 0) > 0 && expiringAt !== undefined ? (
+                            <span>{t('oaBonusExpireAt', { time: formatExpireShort(expiringAt) || formatStored(expiringAt) })}</span>
+                          ) : undefined
+                        }
+                        actionsSlot={
+                          <>
+                            <Button
+                              className={styles.accountActionButton}
+                              variant="outline"
+                              size="sm"
+                              disabled={busy || loginPending || flagBusy === account.id}
+                              onClick={() => void startOAuthLogin(account.id)}
+                            >
+                              {reloginId === account.id && loginPending ? t('reloginPending') : t('accountRelogin')}
+                            </Button>
+                            <span className={styles.accountMenuAnchor} data-account-menu>
+                              <Button
+                                className={styles.accountActionButton}
+                                variant="outline"
+                                size="sm"
+                                aria-expanded={accountMenuFor === account.id}
+                                aria-label={t('accountMore')}
+                                disabled={busy || loginPending || flagBusy === account.id}
+                                onClick={() => setAccountMenuFor(current => (current === account.id ? null : account.id))}
+                              >
+                                ⋯
+                              </Button>
+                              {accountMenuFor === account.id && (
+                                <div className={styles.accountMenu} role="menu">
+                                  {!account.active && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className={styles.accountMenuItem}
+                                      onClick={() => {
+                                        setAccountMenuFor(null)
+                                        void switchActiveAccount(account.id)
+                                      }}
+                                    >
+                                      {t('oaMakeActive')}
+                                    </button>
+                                  )}
+                                  <a
+                                    role="menuitem"
+                                    className={styles.accountMenuItem}
+                                    href={OFFICEACE_PORTAL_URL}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    onClick={() => setTimeout(() => setAccountMenuFor(null), 0)}
+                                  >
+                                    {t('creditsDetailLink')}
+                                  </a>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className={`${styles.accountMenuItem} ${styles.danger}`}
+                                    onClick={() => {
+                                      setAccountMenuFor(null)
+                                      void removeAccount(account.id)
+                                    }}
+                                  >
+                                    {t('accountRemove')}
+                                  </button>
+                                </div>
+                              )}
+                            </span>
+                          </>
+                        }
+                        t={t}
+                      />
+                    )
+                  })}
+                </div>
+                {accounts.length > 1 && (
+                  <div className={styles.claimAllRow}>
+                    <Button variant="outline" size="sm" disabled={claimingId !== null} onClick={() => void claim()}>
+                      {claimingId === CLAIM_ALL ? t('claimPending') : t('claimAll')}
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </TabPanel>
+
+            <TabPanel id={panelId('models')} labelledBy={tabId('models')} active={activeTab === 'models'}>
+              {selection !== null ? (
+                <div className={styles.section}>
+                  <div className={styles.listHead}>
+                    <span className={styles.listTitle}>
+                      {t('modelsTitle')} · {t('selectedCount', { n: draft.length, total: all })}
+                    </span>
+                    <span className={styles.listOps}>
+                      <Button variant="outline" size="sm" disabled={refreshing || auditingModels} onClick={() => void refreshCatalog()}>
+                        {refreshing ? t('refreshing') : t('refreshModels')}
+                      </Button>
+                      {selection.writable && (
+                        <>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={auditingModels || refreshing || draft.length === 0}
+                            onClick={() => void auditModels()}
+                          >
+                            {auditingModels ? t('oaAuditRunning') : t('oaAuditModels')}
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={draft.length === all || savingModels || auditingModels}
+                            onClick={() => {
+                              setSavedModels(false)
+                              setModelError(null)
+                              setDraft(selection.choices.map(c => c.id))
+                            }}
+                          >
+                            {t('selectAll')}
+                          </Button>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={draft.length === 0 || !dirty || savingModels || auditingModels}
+                            onClick={() => void saveModels()}
+                          >
+                            {savingModels ? t('saving') : savedModels && !dirty ? t('saved') : t('saveModels')}
+                          </Button>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  <p className={styles.hint}>
+                    {draft.length === 0
+                      ? t('oaKeepOneModel')
+                      : selection.restricted
+                        ? t('optionalModelsHint')
+                        : t('optionalModelsAllHint')}
+                  </p>
+                  <p className={styles.hint}>{t('oaAuditHint')}</p>
+                  {unavailableCount > 0 && (
+                    <p className={styles.hint} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span>{t('oaHiddenUnavailable', { n: unavailableCount })}</span>
+                      <Button variant="outline" size="sm" disabled={restoringModels || auditingModels || refreshing} onClick={() => void restoreUnavailableModels()}>
+                        {restoringModels ? t('refreshing') : t('oaRestoreUnavailable')}
+                      </Button>
+                    </p>
+                  )}
+                  {refreshMsg !== null && <p className={styles.hint}>{refreshMsg}</p>}
+                  {auditMsg !== null && <p className={styles.hint}>{auditMsg}</p>}
+                  <div className={styles.modelChoices}>
+                    {selection.choices.map(choice => (
+                      <ModelChoiceRow
+                        key={choice.id}
+                        choice={choice}
+                        checked={draft.includes(choice.id)}
+                        writable={selection.writable}
+                        savingModels={savingModels}
+                        windowOpen={windowOpenFor === choice.id}
+                        windowText={
+                          windowDrafts[choice.id] !== undefined
+                            ? windowDrafts[choice.id]
+                            : choice.contextWindowOverride !== undefined
+                              ? String(choice.contextWindowOverride)
+                              : choice.contextWindow === undefined ? '' : String(choice.contextWindow)
+                        }
+                        outputText={outputDisplayText(choice, outputDrafts)}
+                        windowSaving={windowSaving === choice.id}
+                        outputSaving={outputSaving === choice.id}
+                        testingId={testingId}
+                        result={testResults[choice.id]}
+                        onCheck={on => setModel(choice.id, on)}
+                        onWindowOpen={() => {
+                          if (windowOpenFor === choice.id) {
+                            closeWindow()
+                            return
+                          }
+                          if (windowOpenFor !== null) closeWindow()
+                          setWindowOpenFor(choice.id)
+                        }}
+                        onRequestClose={() => closeWindow()}
+                        onWindowDraft={value => setWindowDrafts(current => ({ ...current, [choice.id]: value }))}
+                        onWindowCommit={raw => void commitWindow(choice, raw)}
+                        onOutputDraft={value => setOutputDrafts(current => ({ ...current, [choice.id]: value }))}
+                        onOutputCommit={raw => void commitOutput(choice, raw)}
+                        onTest={() => void testModel(choice.id)}
+                        t={t}
+                      />
+                    ))}
+                  </div>
+                  {modelError !== null && <p className={styles.error}>{modelError}</p>}
+                  {windowError !== null && <p className={styles.error}>{windowError}</p>}
+                </div>
+              ) : (
+                <div className={styles.section}>
+                  <p className={styles.hint}>{t('descLoading')}</p>
+                  <Button variant="outline" size="sm" onClick={() => void loadSelection()}>{t('retry')}</Button>
+                </div>
+              )}
+            </TabPanel>
+
+            <TabPanel id={panelId('usage')} labelledBy={tabId('usage')} active={activeTab === 'usage'}>
+              <UsageSection
+                usage={usageOrEmpty(status?.usage)}
+                accounts={accounts}
+                officialUsageUrl={OFFICEACE_PORTAL_URL}
+                t={t}
+              />
+            </TabPanel>
+
+            <TabPanel id={panelId('display')} labelledBy={tabId('display')} active={activeTab === 'display'}>
+              <div className={`${styles.groupHead} ${styles.groupHeadFirst}`}>
+                <span className={styles.groupLabel}>{t('displayGroupUi')}</span>
+              </div>
+                <div className={styles.section}>
+                  <div className={styles.sectionHead}>
+                    <span className={styles.sectionLabel}>{t('displayTitle')}</span>
+                  </div>
+                  <p className={styles.hint}>{t('oaDisplayHint')}</p>
+                  <div className={styles.choices}>
+                    <div className={styles.choiceRow}>
+                      <Checkbox
+                        className={styles.check}
+                        checked={dockState.credits}
+                        disabled={!dockState.writable || dockSavingKeys.has('credits')}
+                        onChange={on => void toggleDock('credits', on)}
+                        label={t('displayCreditsToggle')}
+                      />
+                    </div>
+                    <div className={styles.choiceRow}>
+                      <Checkbox
+                        className={styles.check}
+                        checked={dockState.modelDetail}
+                        disabled={!dockState.writable || dockSavingKeys.has('modelDetail')}
+                        onChange={on => void toggleDock('modelDetail', on)}
+                        label={t('oaModelDetailToggle')}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+              <div className={styles.groupHead}>
+                <span className={styles.groupLabel}>{t('oaAutoClaimTitle')}</span>
+              </div>
+                <div className={styles.section}>
+                  <div className={styles.sectionHead}>
+                    <span className={styles.sectionLabel}>{t('displayAutoClaimTitle')}</span>
+                  </div>
+                  <p className={styles.hint}>{t('oaAutoClaimHint')}</p>
+                  <div className={styles.choices}>
+                    <div className={styles.choiceRow}>
+                      <Checkbox
+                        className={styles.check}
+                        checked={dockState.autoClaim}
+                        disabled={!dockState.writable || dockSavingKeys.has('autoClaim')}
+                        onChange={on => void toggleDock('autoClaim', on)}
+                        label={t('oaAutoClaimToggle')}
+                      />
+                    </div>
+                  </div>
+                  {status?.lastAutoClaim?.at !== undefined && (
+                    <p className={styles.hint}>
+                      {t('oaAutoClaimLast', {
+                        time: formatStored(status.lastAutoClaim.at),
+                        state: status.lastAutoClaim.ok === true ? t('oaAutoClaimLastOk') : t('oaAutoClaimLastFail'),
+                      })}
+                    </p>
+                  )}
+                  {!dockState.writable && <p className={styles.hint}>{t('displayNotWritable')}</p>}
+                  {dockError !== null && <p className={styles.error}>{t('displayFailed', { message: dockError })}</p>}
+                </div>
+            </TabPanel>
+          </>
+        ) : (
+          <div className={styles.section}>
+            {expired && <p className={styles.hint}>{t('expiredHint')}</p>}
+            <div className={styles.actions}>
+              <Button variant="primary" disabled={busy || loginPending} onClick={() => void startOAuthLogin()}>
+                {loginPending ? t('signingIn') : t('signIn')}
+              </Button>
+            </div>
+            {loginUrl !== null && (
+              <p className={styles.hint}>
+                {t('openManually')}{' '}
+                <a className={styles.link} href={loginUrl} target="_blank" rel="noreferrer">{loginUrl}</a>
+              </p>
+            )}
+          </div>
+        )}
+        {msg !== null && <p className={styles.error}>{msg}</p>}
+      </div>
+    </div>
+  )
+}

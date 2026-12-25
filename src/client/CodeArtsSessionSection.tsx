@@ -22,15 +22,25 @@ import styles from './CodeArtsLive.module.css'
 export interface CodeArtsSessionSectionProps {
   /** locale 翻译函数（插件自己的 namespace）。 */
   t: (key: string, params?: Record<string, unknown>) => string
+  /** 宿主槽位注入的模型选择投影读取器（session 作用域自带）。 */
+  useProjection?: (key: string) => unknown
+  /** 仅当当前会话选中的 provider 等于该值时显示；不传则保持上游默认行为。 */
+  providerId?: string
 }
 
 function formatNumber(value: number): string {
   return new Intl.NumberFormat().format(Math.round(value))
 }
 
-export function CodeArtsSessionSection({ t }: CodeArtsSessionSectionProps): ReactElement | null {
+const noopProjection = (): unknown => undefined
+
+export function CodeArtsSessionSection({ t, useProjection, providerId }: CodeArtsSessionSectionProps): ReactElement | null {
+  const readProjection = useProjection ?? noopProjection
+  const selection = readProjection('modelSelection') as { next?: { provider?: string }; lastUsed?: { provider?: string } } | undefined
+  const activeProvider = (selection?.next ?? selection?.lastUsed)?.provider
   const snap = useSyncExternalStore(subscribeLive, liveSnapshot, liveSnapshot)
   if (!snap.loaded) return null
+  if (providerId !== undefined && activeProvider !== undefined && activeProvider !== providerId) return null
 
   const rows: ReactElement[] = []
   if (snap.queue !== null) {

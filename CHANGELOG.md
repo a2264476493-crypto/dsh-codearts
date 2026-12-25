@@ -3,6 +3,29 @@
 本文件记录本插件的重要改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **新增 `officeace`（华为云果办 / OfficeAce）provider**：与 `codearts` 并列。走华为云浏览器
+  OAuth（PKCE + DPoP；云端 `state` + 轮询授权码，无需安装 OfficeAce 桌面端），登录后自动换取
+  账号自己网关的地址与 Basic(appKey:appSecret)。提供模型列表、对话、`GET /v1/subscription`
+  积分与 `POST /v1/subscription/bonus/claim` 签到，以及 `/api/officeace/*` 路由与设置卡片。
+- STS 临时凭据到期前自动刷新（单飞，防并发轮换）；多账号凭据存 `$DSH_HOME/.officeace-accounts.json`
+  （自动兼容迁移旧单账号 `.officeace-auth.json`，旧文件只读不改），与码道的 `.codearts-accounts.json` 分离。
+- 多账号管理：启停、切换当前、备注、删除、重新登录（重登不抢 active、登录账号不一致标记 `conflict`），
+  shim 按候选顺序在 429/402/401/403 时自动切换下一个启用账号并独立记录用量/失败账本（`.officeace-usage.json`）。
+- 设置卡片与码道同构四子页（账号/模型/用量/显示）：抽取共享展示层 `CardShared.tsx`
+  （账号卡、额度块、模型行窗口/输出滑块弹层、用量热力图/柱状图）供码道与果办共用，DOM 与样式一致。
+- 模型能力：白名单勾选（`[]` = 全启用，卡片勾选 0 个禁止保存）、上下文窗口/最大输出覆盖接口、
+  模型显示名美化、两位小数倍率后缀与同 id 大小写去重（保留更大上下文窗口项）；「实测可用性」实测确认 404/401 的型号持久化写入 `~/.dsh/.officeace-unavailable.json` 黑名单，**直接踢出模型列表和模型选择器**（429/超时不误杀、重启仍生效、测通自动恢复），可用「恢复已移出型号」一键清空恢复（新增 `/api/officeace/unavailable-models` 路由）。
+- 积分口径与展示：经上游 `/v1/subscription/usage` 对账实锤 `current_value` 为**已消耗**积分，`remain = points - current_value`；72h 临期金额按剩余量计算、Dock 弹层标题 `OfficeAce 积分`、临期提示精确到实际到期时间、积分金额保留两位小数，套餐到期区分、
+  今日签到已领/可领状态与「今日已领」大按钮、过期 STS 刷新失败给出中文重登提示。
+- 会话状态面板分节：新增 `OfficeAceSessionSection`；分节通过宿主 session 作用域自带的 `useProjection('modelSelection')` 判断当前 provider（码道分节仅新增可选 `providerId` 过滤参数与注册处传参，码道积分仍按上游整数显示）。当前模型为果办时显示 `OfficeAce 果办` 积分并收起码道分节，切回码道时恢复码道分节。
+- 对话积分 Dock：复用 `CodeArtsCreditDock` 并支持 `isolatedDock` 隔离模式（不写共享 `dock-store`、不影响码道开关），
+  同时挂载到输入框工具行（`conversation.input.left`）与底部 Dock（`conversation.composer.dock`）双槽位。
+- 补充 `test/officeace.test.ts` 覆盖积分解析、签到结果映射、缓存单飞、全部核心路由、登录会话与 shim 换号记账。
+
 ## [1.4.26] - 2026-12-23
 
 ### 新增
