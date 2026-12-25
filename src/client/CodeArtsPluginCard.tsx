@@ -15,6 +15,37 @@ import { dockSnapshot, publishDock, subscribeDock } from './dock-store.ts'
 import { concurrencySnapshot, publishConcurrency, subscribeConcurrency } from './concurrency-store.ts'
 import { latencyP95Label } from './latency-label.ts'
 import styles from './CodeArtsPluginCard.module.css'
+import {
+  CLAIM_ALL,
+  CreditQuotaBlock,
+  OFFICIAL_USAGE_URL,
+  ModelChoiceRow,
+  OUTPUT_STOPS,
+  RepoLink,
+  TabPanel,
+  UsageSection,
+  WINDOW_STOPS,
+  claimMessagesOf,
+  claimText,
+  creditErrorText,
+  formatClock,
+  formatCount,
+  formatCredits,
+  formatStored,
+  formatTokens,
+  formatWindow,
+  modelName,
+  outputStopIndex,
+  windowStopIndex,
+} from './CardShared.tsx'
+import type {
+  CardTab,
+  ClaimResponse,
+  ModelChoice,
+  ModelSelectionDoc,
+  ModelTestResult,
+  Translate,
+} from './CardShared.tsx'
 
 export interface CodeArtsPluginCardInjected {
   t: (key: string, params?: Record<string, string | number>) => string
@@ -24,42 +55,6 @@ interface LocalStatus extends Omit<CodeArtsWebStatus, 'models' | 'usage'> {
   models?: readonly { id: string; name: string }[]
   /** 老宿主/取不到账本时可能没有这一块，卡片据此隐藏用量区块。 */
   usage?: CodeArtsWebUsage
-}
-
-interface ModelChoice {
-  id: string
-  name: string
-  enabled: boolean
-  benefit?: boolean
-  blocked?: boolean
-  /** 后端已经格式化好的倍率（`x0.18`，福利为 `x0.00`）。 */
-  ratio?: string
-  /** 支持图片输入（挂「识图」Tag；纯文本模型缺省）。 */
-  supportsImages?: boolean
-  /** 本周期累计调用次数（26.12.200 statistics/plugin/models）；没拉到时缺省不显示。 */
-  invokeCount?: number
-  /** 上游今天判定该模型不可用的原因（挂「异常」Tag，悬浮显示）。 */
-  error?: string
-  /** 上游返回的上下文窗口；undefined 表示没返回（后端那个 32768 是兜底值，不能当真）。 */
-  contextWindow?: number
-  /** 上游标称窗口（被覆盖/学习压低之前的原值）：输入框清空后要回到这里。 */
-  contextWindowDiscovered?: number
-  /** 用户给这个模型设的窗口覆盖值；undefined = 跟随上游。 */
-  contextWindowOverride?: number
-  /** 上游返回的最大输出 token（生效值：覆盖后的天花板）。 */
-  maxTokens?: number
-  /** 上游声明的输出上限（覆盖之前的原值）：输入框清空后要回到这里（issue #15）。 */
-  maxTokensDiscovered?: number
-  /** 用户给这个模型设的输出上限覆盖值；undefined = 跟随上游。 */
-  maxTokensOverride?: number
-}
-
-interface ModelSelectionDoc {
-  selection: {
-    choices: ModelChoice[]
-    restricted: boolean
-    writable: boolean
-  }
 }
 
 /** POST /api/codearts/refresh-models 的响应（后端契约见 web-status.ts）。 */
@@ -72,128 +67,11 @@ interface RefreshModelsResponse {
   message?: string
 }
 
-function formatStored(ts: number | undefined): string {
-  if (ts === undefined || !Number.isFinite(ts)) return ''
-  try {
-    return new Date(ts).toLocaleString()
-  } catch {
-    return String(ts)
-  }
-}
-
-/** 目录里的 name 自带「 · x0.18 · 福利」尾巴，这里已经用 Tag 表达了就别重复。 */
-function modelName(choice: ModelChoice): string {
-  return stripModelSuffixes(choice.name)
-}
-
-/** 官方用量明细页。 */
-const OFFICIAL_USAGE_URL = 'https://codearts.huaweicloud.com/portal/settings/personal-usage'
-
-/**
- * 购买积分包页（26.12.100 product.json `individualAddPoints` 直出）。
- *
- * 上游对个人/企业给两条 URL，个人版入口在这里兜底；响应里的 package_url
- * 是套餐管理页，跟「买包」不是一回事，所以单独放一条链接。
- */
 const ADD_POINTS_URL =
   'https://console.huaweicloud.com/devcloud/?region=cn-north-4&locale=zh-cn#/subscribe/packageBuy?packageType=codearts_doer_credits_pkg_individual_buy'
 
 /** 插件仓库：卡片上唯一值得跳出去的外链，顺带求一个 Star。 */
 const GITHUB_REPO_URL = 'https://github.com/elegant01/dsh-codearts'
-
-/** token 数按人类习惯缩写：12345 -> 12.3k。 */
-function formatTokens(value: number): string {
-  if (!Number.isFinite(value)) return '0'
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`
-  return String(Math.round(value))
-}
-
-function formatCount(value: number): string {
-  return Number.isFinite(value) ? String(Math.round(value)) : '0'
-}
-
-/** GitHub 胶囊里的猫标；描边跟随文字颜色。 */
-function GitHubGlyph(): React.ReactElement {
-  return (
-    <svg className={styles.repoMark} viewBox="0 0 24 24" fill="none" aria-hidden="true" focusable="false">
-      <path
-        d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"
-        stroke="currentColor"
-        strokeWidth="1.7"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M9 18c-4.51 2-5-2-7-2"
-        stroke="currentColor"
-        strokeWidth="1.7"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
-/** 实心五角星：平时跟文字一个灰阶，悬停整枚胶囊时变金色。 */
-function StarGlyph(): React.ReactElement {
-  return (
-    <svg className={styles.repoStar} viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-      <path
-        d="M12 2.6l2.95 5.98 6.6.96-4.78 4.66 1.13 6.57L12 17.67l-5.9 3.1 1.13-6.57L2.45 9.54l6.6-.96L12 2.6z"
-        fill="currentColor"
-      />
-    </svg>
-  )
-}
-
-
-/** 积分/token 千分位格式化（2000 → "2,000"）。 */
-function formatCredits(value: number): string {
-  return Number.isFinite(value) ? new Intl.NumberFormat().format(Math.round(value)) : '0'
-}
-
-/** 浮层里的明细数字要精确到个位并带千分位，不用 k/M 缩写。 */
-function exactCount(value: number): string {
-  return formatCredits(value)
-}
-
-/** POST /api/codearts/claim 的响应（后端契约见 web-status.ts 的 CodeArtsClaimResult）。 */
-interface ClaimResponse {
-  ok?: boolean
-  claimed?: boolean
-  state?: CodeArtsWelfareState
-  amount?: number
-  message?: string
-  /** 逐账号结果：批量领取时卡片按 id 把文案挂回各自的积分块。 */
-  results?: ({ id?: string } & Omit<ClaimResponse, 'results'>)[]
-}
-
-/** 批量领取的 claimingId 哨兵（真实账号 id 不会等于它）。 */
-const CLAIM_ALL = '*'
-
-/** 一次领取操作的文案：优先用后端逐号结果，老后端只回一条时按 id 归位。 */
-function claimMessagesOf(
-  data: ClaimResponse | null,
-  accountIds: readonly string[],
-  t: Translate,
-): Record<string, string> {
-  const out: Record<string, string> = {}
-  if (data === null) return out
-  const results = data.results ?? []
-  if (results.length > 0) {
-    for (const result of results) {
-      if (result.id !== undefined) out[result.id] = claimText(result, t)
-    }
-    return out
-  }
-  for (const id of accountIds) out[id] = claimText(data, t)
-  return out
-}
-
-type Translate = CodeArtsPluginCardInjected['t']
-
-type CardTab = 'accounts' | 'models' | 'usage' | 'display'
 
 /** 「显示」页的开关键（与 CodeArtsDockFlags 一一对应）。 */
 type DockKey = 'credits' | 'queue' | 'sidebar' | 'settingsEntry' | 'modelDetail' | 'autoClaim' | 'keepAliveDaemon' | 'queueWait'
@@ -224,7 +102,6 @@ let lastStatusSnapshot: LocalStatus | null = null
  * 实测结果也要跨挂载保留：一次实测要真发一次请求、等上游回话，用户切到别的
  * 页再回来就清空，等于逼他重测。模块级存一份，进程内不丢。
  */
-type ModelTestResult = { ok: boolean; message: string; ms?: number }
 const lastTestResults: Record<string, ModelTestResult> = {}
 
 /**
@@ -232,61 +109,8 @@ const lastTestResults: Record<string, ModelTestResult> = {}
  *
  * undefined 表示上游没给 —— 此时后端下发的 32768 是兜底值，不能当成真的印出来。
  */
-function formatWindow(tokens: number | undefined): string {
-  if (tokens === undefined || !Number.isFinite(tokens) || tokens <= 0) return '—'
-  if (tokens >= 1_048_576) return `${Math.round(tokens / 1_048_576)}M`
-  if (tokens >= 1_024) return `${Math.round(tokens / 1_024)}K`
-  return String(tokens)
-}
-
-/**
- * 窗口滑块的刻度。
- *
- * 不按 token 线性拖动：8K 到 2M 线性铺开的话，前 90% 的行程都在 100K 以下，最该调
- * 的那一段（目录标称 1M、实际只有 49 万）反而只有几像素。刻度按「人眼能分辨的档」摆，
- * 输入框仍然可以填任意值。
- */
-const WINDOW_STOPS = [
-  8_192, 16_384, 32_768, 65_536, 131_072, 196_608, 262_144, 393_216,
-  491_520, 524_288, 774_000, 1_048_576, 1_572_864, 2_097_152,
-] as const
-
-/** 当前值落在哪个刻度上（不在刻度里就取最近的）。 */
-function windowStopIndex(tokens: number | undefined): number {
-  const fallback = WINDOW_STOPS.indexOf(1_048_576)
-  if (tokens === undefined || !Number.isFinite(tokens) || tokens <= 0) return fallback
-  let best = 0
-  for (let i = 1; i < WINDOW_STOPS.length; i += 1) {
-    if (Math.abs(WINDOW_STOPS[i] - tokens) < Math.abs(WINDOW_STOPS[best] - tokens)) best = i
-  }
-  return best
-}
-
-/**
- * 输出上限的档位（issue #15）。
- *
- * 和窗口刻度分开：输出上限的常见值集中在 8K~128K，把 2M 那几档摆进来只会让
- * 前半段挤成一团。企业自定义模型实测的 131072 必须在列表里 —— 否则「开覆盖
- * 越过 65536 的墙」这件事在滑块上根本点不出来（输入框仍可填任意值）。
- */
-const OUTPUT_STOPS = [
-  1_024, 2_048, 4_096, 8_000, 8_192, 16_000, 16_384, 32_000, 32_768,
-  65_536, 98_304, 131_072, 196_608, 262_144,
-] as const
-
 /** 卡片上并发调节的上限。服务端允许到 16，界面按套餐留到 8 就够用了。 */
 const MAX_CONCURRENCY_UI = 8
-
-/** 当前值落在哪个输出档位上（不在刻度里就取最近的）。 */
-function outputStopIndex(tokens: number | undefined): number {
-  const fallback = OUTPUT_STOPS.indexOf(65_536)
-  if (tokens === undefined || !Number.isFinite(tokens) || tokens <= 0) return fallback
-  let best = 0
-  for (let i = 1; i < OUTPUT_STOPS.length; i += 1) {
-    if (Math.abs(OUTPUT_STOPS[i] - tokens) < Math.abs(OUTPUT_STOPS[best] - tokens)) best = i
-  }
-  return best
-}
 
 /** 体检里一条检查的标题。账号级检查按 id 找回备注名，别让用户对着哈希猜。 */
 function doctorCheckLabel(
@@ -322,72 +146,6 @@ function doctorHintText(id: string, t: CodeArtsPluginCardInjected['t']): string 
     case 'dsh-home-missing': return t('doctorHintDshHome')
     case 'pi-ai': return t('doctorHintPiAi')
     default: return t('doctorHintOther', { id })
-  }
-}
-
-/** 一个 Tab 面板；未选中的用 hidden 留在 DOM 里，草稿和滚动位置都别丢。 */
-function TabPanel({
-  id,
-  labelledBy,
-  active,
-  className,
-  children,
-}: {
-  id: string
-  labelledBy: string
-  active: boolean
-  className?: string
-  children: React.ReactNode
-}): React.ReactElement {
-  return (
-    <div
-      role="tabpanel"
-      id={id}
-      aria-labelledby={labelledBy}
-      hidden={!active}
-      tabIndex={0}
-      className={[styles.tabPanel, className].filter(Boolean).join(' ')}
-    >
-      {children}
-    </div>
-  )
-}
-
-/**
- * 领取结果 → 文案。
- *
- * 本地状态（claimed/already/没有这个活动）用界面自己的话；只有 failed 才透出
- * 上游给的 reason —— 那句往往才是排障要的东西（签名失败、404、非 JSON…）。
- */
-function claimText(data: ClaimResponse | null, t: Translate): string {
-  if (data?.claimed === true) {
-    return t('claimDone', { amount: formatCredits(data.amount ?? 0) })
-  }
-  if (data?.state === 'already') return t('claimAlready')
-  if (data?.state === 'unavailable') return t('claimUnavailable')
-  const message = typeof data?.message === 'string' && data.message !== '' ? data.message : 'request failed'
-  return t('claimFailed', { message })
-}
-
-function formatClock(ts: number | undefined): string {
-  if (ts === undefined || !Number.isFinite(ts)) return ''
-  try {
-    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  } catch {
-    return ''
-  }
-}
-
-/** 后端拿不到积分时的几种「账号本身不可用」原因，换成用户能懂的一句话。 */
-function creditErrorText(message: string, t: Translate): string {
-  switch (message) {
-    case 'account needs sign-in':
-    case 'no usable credential':
-    case 'account not found':
-    case 'account no longer stored':
-      return t('creditsNeedSignIn')
-    default:
-      return message
   }
 }
 
@@ -488,482 +246,6 @@ function CallbackPasteForm({ t, sessionUrl }: { t: Translate; sessionUrl: string
       </div>
       {note !== null && <p className={styles.hint}>{note}</p>}
     </form>
-  )
-}
-
-/** 一条用量条的数据：模型和账号共用同一套渲染。 */
-interface UsageBarRow {
-  id: string
-  label: string
-  totals: CodeArtsWebUsage['today']
-}
-
-/**
- * 缓存命中率：缓存输入 / 全部输入，钳在 0~100。
- *
- * 上游没给缓存字段、或今天压根没有输入时返回 undefined —— 统计块里显示「—」，
- * 不要把「没有数据」写成「0%」。
- */
-function hitPercentOf(totals: CodeArtsWebUsage['today']): number | undefined {
-  const cached = totals.cachedTokens ?? 0
-  if (cached <= 0 || totals.promptTokens <= 0) return undefined
-  return Math.min(100, Math.round((cached / totals.promptTokens) * 100))
-}
-
-/**
- * 悬停明细卡的正文：标题（账号 / 模型 / 日期 / 钟点）+ 输入 / 输出 / 思考 / 缓存 /
- * 请求 / 命中率。用量条和热力图格子共用这一份，改文案或加字段只需动这里。
- */
-function UsageTipBody({
-  label,
-  totals,
-  t,
-}: {
-  label: string
-  totals: CodeArtsWebUsage['today']
-  t: CodeArtsPluginCardInjected['t']
-}): React.ReactElement {
-  const cached = totals.cachedTokens
-  const pct = hitPercentOf(totals)
-  return (
-    <>
-      <div className={styles.usageTipName}>{label}</div>
-      <div className={styles.usageTipSep} />
-      <div className={styles.usageTipRow}>
-        <span>{t('usageTipInput')}</span><span>{exactCount(totals.promptTokens)}</span>
-      </div>
-      <div className={styles.usageTipRow}>
-        <span>{t('usageTipOutput')}</span><span>{exactCount(totals.completionTokens)}</span>
-      </div>
-      {(totals.reasoningTokens ?? 0) > 0 && (
-        <div className={styles.usageTipRow}>
-          <span>{t('usageTipReasoning')}</span><span>{exactCount(totals.reasoningTokens ?? 0)}</span>
-        </div>
-      )}
-      <div className={styles.usageTipRow}>
-        <span>{t('usageTipCached')}</span>
-        <span>{cached === undefined ? t('usageTipNoCache') : exactCount(cached)}</span>
-      </div>
-      <div className={styles.usageTipSep} />
-      <div className={styles.usageTipRow}>
-        <span>{t('usageTipRequests')}</span>
-        <span>{t('usageRequestCount', { n: formatCount(totals.requests) })}</span>
-      </div>
-      {pct !== undefined && (
-        <div className={styles.usageTipRow}>
-          <span>{t('usageTipHit')}</span><span>{pct}%</span>
-        </div>
-      )}
-    </>
-  )
-}
-
-/**
- * 悬停卡贴着指针画：热力图格子只有 36px 宽，卡片锚在格子上会横穿整张卡片，
- * 所以和 agent-acta 一样用 fixed + 指针坐标，靠近右下边界时翻到另一侧。
- */
-function tipPointStyle(point: { x: number; y: number }): React.CSSProperties {
-  const width = 230
-  const height = 190
-  const viewWidth = typeof window === 'undefined' ? 0 : window.innerWidth
-  const viewHeight = typeof window === 'undefined' ? 0 : window.innerHeight
-  const left = viewWidth > 0 && point.x + 16 + width > viewWidth ? point.x - 16 - width : point.x + 16
-  const top = viewHeight > 0 && point.y + 16 + height > viewHeight ? point.y - 16 - height : point.y + 16
-  return { left: Math.max(8, left), top: Math.max(8, top) }
-}
-
-/**
- * 横向条形列表：名称 / 条 / token / 占比 / 请求数。
- *
- * 条长按「占组内总量的比例」画（不是按最大值归一化），所以几条加起来就是全部。
- * token 全 0 的日子（只有请求数、没收到 usage 帧）退回按请求数画。
- */
-function UsageBars({
-  rows,
-  t,
-}: {
-  rows: readonly UsageBarRow[]
-  t: CodeArtsPluginCardInjected['t']
-}): React.ReactElement | null {
-  /** 当前悬停的那一行；卡片浮层只在它上面出现。 */
-  const [hovered, setHovered] = useState<string | null>(null)
-  const tokenMode = rows.some(row => row.totals.totalTokens > 0)
-  const valueOf = (row: UsageBarRow): number =>
-    tokenMode ? row.totals.totalTokens : row.totals.requests
-  const sum = rows.reduce((total, row) => total + valueOf(row), 0)
-  const top = [...rows].sort((a, b) => valueOf(b) - valueOf(a)).slice(0, 5)
-  if (top.length === 0) return null
-  return (
-    <div className={styles.modelChart}>
-      {top.map(row => {
-        const value = valueOf(row)
-        const share = sum > 0 ? (value / sum) * 100 : 0
-        const totals = row.totals
-        const detail = [
-          t('usageRequests', { n: formatCount(totals.requests) }),
-          t('usageTokens', {
-            prompt: formatTokens(totals.promptTokens),
-            completion: formatTokens(totals.completionTokens),
-          }),
-        ].join(' · ')
-        return (
-          <div
-            key={row.id}
-            className={styles.modelRow}
-            title={`${row.label} · ${detail}`}
-            onMouseEnter={() => setHovered(row.id)}
-            onMouseLeave={() => setHovered(prev => (prev === row.id ? null : prev))}
-          >
-            <span className={styles.modelName}>{row.label}</span>
-            <span className={styles.modelTrack}>
-              <span
-                className={styles.modelFill}
-                // 有值但占比极小的项也留 1.5% 的条，否则看起来像没用量。
-                style={{ width: `${value > 0 ? Math.max(share, 1.5) : 0}%` }}
-              />
-            </span>
-            <span className={styles.modelTokens}>
-              {tokenMode ? formatTokens(value) : formatCount(value)}
-            </span>
-            <span className={styles.modelShare}>{share.toFixed(1)}%</span>
-            <span className={styles.modelRequests}>
-              {t('usageRequestCount', { n: formatCount(totals.requests) })}
-            </span>
-
-            {hovered === row.id && (
-              <div className={styles.usageTip} role="tooltip">
-                <UsageTipBody label={row.label} totals={totals} t={t} />
-              </div>
-            )}
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-/** 一格 token 量在整组里的深浅档：0 是空格，其余按相对最大值分 5 档。 */
-function toneOf(volume: number, max: number): string {
-  if (volume <= 0 || max <= 0) return 'empty'
-  const ratio = volume / max
-  if (ratio < 0.15) return 'lv1'
-  if (ratio < 0.35) return 'lv2'
-  if (ratio < 0.6) return 'lv3'
-  if (ratio < 0.85) return 'lv4'
-  return 'lv5'
-}
-
-/** 「YYYY-MM-DD」是本地日历日，不能丢给 `new Date(string)`（会被当成 UTC）。返回周一=0…周日=6。 */
-function weekdayOf(date: string): number {
-  const [year, month, day] = date.split('-').map(Number) as [number, number, number]
-  return (new Date(year, month - 1, day).getDay() + 6) % 7
-}
-
-/**
- * 当月的每日热力图：7 列是周一到周日，格子里的数字是「几号」，底色深浅是那天的 token 量。
- *
- * 画整月而不是「最近 N 天」：日历是熟人界面，缺的格子一眼就知道是「还没到」还是「没用量」；
- * 颜色用 agent-acta 那套绿阶。精确数字（输入 / 缓存 / 命中率 / 条数）全放进悬停提示。
- */
-function UsageHeat({
-  days,
-  t,
-}: {
-  days: readonly { date: string; totals: CodeArtsWebUsage['today'] }[]
-  t: CodeArtsPluginCardInjected['t']
-}): React.ReactElement {
-  const [hovered, setHovered] = useState<string | null>(null)
-  /** 指针离开格子就清掉，卡片跟着指针停在那一次进入的位置。 */
-  const [point, setPoint] = useState<{ x: number; y: number } | null>(null)
-  const last = days.at(-1)
-  const month = last?.date.slice(0, 7) ?? ''
-  const inMonth = days.filter(day => day.date.startsWith(month))
-  const max = inMonth.reduce((peak, day) => Math.max(peak, day.totals.totalTokens), 0)
-  const [year, monthNo] = month.split('-').map(Number) as [number, number]
-  const span = month === '' ? [] : Array.from({ length: new Date(year, monthNo, 0).getDate() }, (_, index) => {
-    const day = index + 1
-    const date = `${month}-${String(day).padStart(2, '0')}`
-    const found = inMonth.find(entry => entry.date === date)
-    return { date, day, totals: found?.totals, future: last !== undefined && date > last.date }
-  })
-  // 1 号要落在它自己的星期列上，前面补透明格。
-  const offset = month === '' ? 0 : weekdayOf(`${month}-01`)
-  const shown = span.find(entry => entry.date === hovered)
-  return (
-    <>
-      <div className={styles.heatLegend}>
-        <span>{t('usageHeatLess')}</span>
-        {['lv1', 'lv2', 'lv3', 'lv4', 'lv5'].map(tone => (
-          <span key={tone} className={styles.heatLegendChip} data-tone={tone} />
-        ))}
-        <span>{t('usageHeatMore')}</span>
-      </div>
-      <div className={styles.heatGrid}>
-        {t('usageHeatWeekdays').split(' ').map(label => (
-          <span key={label} className={styles.heatWeekday}>
-            {label}
-          </span>
-        ))}
-        {Array.from({ length: offset }, (_, index) => (
-          <span key={`pad-${String(index)}`} className={styles.heatCell} data-tone="pad" />
-        ))}
-        {span.map(entry => {
-          // 未来的日子只留日期；本月里已经过去却没有记录的日子是浅底空格，不参与深浅编码。
-          const tone = entry.future
-            ? 'out'
-            : entry.totals === undefined
-              ? 'empty'
-              : toneOf(entry.totals.totalTokens, max)
-          return (
-            <span
-              key={entry.date}
-              className={styles.heatCell}
-              data-tone={tone}
-              data-today={entry.date === last?.date ? 'true' : undefined}
-              onMouseEnter={entry.totals === undefined ? undefined : event => {
-                setHovered(entry.date)
-                setPoint({ x: event.clientX, y: event.clientY })
-              }}
-              onMouseLeave={entry.totals === undefined ? undefined : () => {
-                setHovered(null)
-              }}
-            >
-              {entry.day}
-            </span>
-          )
-        })}
-      </div>
-      {shown?.totals !== undefined && point !== null && (
-        <div
-          className={styles.usageTip}
-          data-float="true"
-          role="tooltip"
-          style={tipPointStyle(point)}
-        >
-          <UsageTipBody label={shown.date} totals={shown.totals} t={t} />
-        </div>
-      )}
-      <p className={styles.trendTip}>{t('usageTrendHint')}</p>
-    </>
-  )
-}
-
-/**
- * 今天逐小时：一行 24 格，深浅同样是相对最大值的档位，轴标签每 6 格画一个。
- *
- * 只在有真实小时桶时画 —— 功能上线前的小时没有回填，全画成空格会被误读成「跑了但没用量」。
- */
-function UsageHours({
-  hours,
-  t,
-}: {
-  hours: readonly { hour: number; totals: CodeArtsWebUsage['today'] }[]
-  t: CodeArtsPluginCardInjected['t']
-}): React.ReactElement {
-  const [hovered, setHovered] = useState<number | null>(null)
-  const [point, setPoint] = useState<{ x: number; y: number } | null>(null)
-  const max = hours.reduce((peak, hour) => Math.max(peak, hour.totals.totalTokens), 0)
-  const shown = hovered === null ? undefined : hours.find(entry => entry.hour === hovered)
-  return (
-    <>
-      <div className={styles.heatHours}>
-        {hours.map(entry => (
-          <span
-            key={entry.hour}
-            className={styles.heatHourCell}
-            data-tone={toneOf(entry.totals.totalTokens, max)}
-            onMouseEnter={event => {
-              setHovered(entry.hour)
-              setPoint({ x: event.clientX, y: event.clientY })
-            }}
-            onMouseLeave={() => {
-              setHovered(null)
-            }}
-          />
-        ))}
-      </div>
-      <div className={styles.heatAxis}>
-        {hours.map(entry => (
-          <span key={entry.hour} className={styles.heatAxisSlot}>
-            {entry.hour % 6 === 0 ? entry.hour : ''}
-          </span>
-        ))}
-      </div>
-      {shown !== undefined && point !== null && (
-        <div
-          className={styles.usageTip}
-          data-float="true"
-          role="tooltip"
-          style={tipPointStyle(point)}
-        >
-          <UsageTipBody
-            label={`${String(shown.hour).padStart(2, '0')}:00`}
-            totals={shown.totals}
-            t={t}
-          />
-        </div>
-      )}
-      <p className={styles.trendTip}>{t('usageTrendHint')}</p>
-    </>
-  )
-}
-
-/**
- * 用量区块。
- *
- * 只展示**本机经插件发出**的请求（不等于账号总额度 —— 账号额度见上方积分区块）；
- * 会话槽位是真事实 —— 每账号 3 个并发会话、被占时要等约 52 秒才释放，这也正是
- * 「打断后重新提问要等」的原因。
- */
-function UsageSection({
-  usage,
-  accounts,
-  t,
-}: {
-  usage: CodeArtsWebUsage
-  accounts: readonly { id: string; label?: string; userName?: string }[]
-  t: CodeArtsPluginCardInjected['t']
-}): React.ReactElement {
-  const stateLabel: Record<CodeArtsWebUsage['slots'][number]['state'], string> = {
-    ok: t('usageStateOk'),
-    capped: t('usageStateCapped'),
-    cooling: t('usageStateCooling'),
-    disabled: t('usageStateDisabled'),
-  }
-  // 已删账号的当日用量仍会留在账本里，这时只能退回显示 id。
-  const nameOf = new Map(
-    accounts.map(account => [account.id, account.label?.trim() || account.userName?.trim() || account.id]),
-  )
-  const accountRows: UsageBarRow[] = Object.entries(usage.byAccountToday).map(([id, totals]) => ({
-    id,
-    label: nameOf.get(id) ?? id,
-    totals,
-  }))
-  const modelRows: UsageBarRow[] = usage.byModelToday.map(entry => ({
-    id: entry.id,
-    label: entry.id.split(' · ')[0],
-    totals: entry.totals,
-  }))
-  const today = usage.today
-  // 失败率的分母是「进了 shim 的请求」，不是上游收到的请求 —— 排队/换号失败也该算。
-  const failures = usage.failuresToday ?? { total: 0, byKind: {} }
-  // 「一次都没成功、但一直在失败」也要能看到失败率，不能因为 requests=0 就整段空着。
-  const hasUsage = usage.allTime.requests > 0 || today.requests > 0 || failures.total > 0
-  const hit = hitPercentOf(today)
-  const attempts = today.requests + failures.total
-  const failRate = attempts > 0 ? Math.round((failures.total / attempts) * 100) : undefined
-  const latency = usage.latencyToday ?? { samples: 0, overflow: false }
-  return (
-    <div className={styles.section}>
-      <div className={styles.sectionHead}>
-        <span className={styles.sectionLabel}>{t('usageTitle')}</span>
-        <span className={styles.count}>
-          {t('usageRange', {
-            today: formatCount(today.requests),
-            last30: formatCount(usage.last30.requests),
-          })}
-        </span>
-      </div>
-
-      {!hasUsage ? (
-        <p className={styles.hint}>{t('usageEmpty')}</p>
-      ) : (
-        <>
-          <p className={styles.statLine}>
-            <span className={styles.statItem}>
-              <span className={styles.statLabel}>{t('usageStatTokens')}</span>
-              <span className={styles.statValue}>{formatTokens(today.totalTokens)}</span>
-              <span className={styles.statSub}>
-                {t('usageStatIn', { n: formatTokens(today.promptTokens) })}
-                {/* 思考 token 是输出的子集：不进列里占宽度，挂在这里。 */}
-                {(today.reasoningTokens ?? 0) > 0
-                  ? ` · ${t('usageStatThinking', { n: formatTokens(today.reasoningTokens ?? 0) })}`
-                  : ''}
-              </span>
-            </span>
-            <span className={styles.statItem}>
-              <span className={styles.statLabel}>{t('usageStatHit')}</span>
-              <span className={styles.statValue}>{hit === undefined ? '—' : `${hit}%`}</span>
-            </span>
-            <span className={styles.statItem}>
-              <span className={styles.statLabel}>{t('usageStatRequests')}</span>
-              <span className={styles.statValue}>{formatCount(today.requests)}</span>
-            </span>
-            <span className={styles.statItem}>
-              <span className={styles.statLabel}>{t('usageStatFailures')}</span>
-              <span className={styles.statValue}>{failRate === undefined ? '—' : `${failRate}%`}</span>
-              <span className={styles.statSub}>
-                {t('usageStatFailureCount', { n: formatCount(failures.total) })}
-              </span>
-            </span>
-            <span className={styles.statItem}>
-              <span className={styles.statLabel}>{t('usageStatLatency')}</span>
-              <span className={styles.statValue}>{latencyP95Label(latency)}</span>
-              <span className={styles.statSub}>
-                {latency.p50 === undefined
-                  ? t('usageStatLatencyEmpty')
-                  : t('usageStatLatencyDetail', { p50: formatCount(latency.p50), n: formatCount(latency.samples) })}
-              </span>
-            </span>
-          </p>
-
-          {(usage.recentDays ?? []).length > 0 && (
-            <>
-              <p className={styles.hint}>{t('usageTrendWeek')}</p>
-              <UsageHeat days={usage.recentDays ?? []} t={t} />
-            </>
-          )}
-          {(usage.todayByHour ?? []).length > 0 && (
-            <>
-              <p className={styles.hint}>{t('usageTrendHour')}</p>
-              {/* 逐小时是这次才有的口径：启用前的小时没有回填，别画成「跑了但没用量」。 */}
-              {(usage.todayByHour ?? []).some(entry => entry.totals.requests > 0) ? (
-                <UsageHours hours={usage.todayByHour ?? []} t={t} />
-              ) : (
-                <p className={styles.trendTip}>{t('usageTrendHourEmpty')}</p>
-              )}
-            </>
-          )}
-
-          {accounts.length > 1 && accountRows.length > 0 && (
-            <>
-              <p className={styles.hint}>{t('usageByAccount')}</p>
-              <UsageBars rows={accountRows} t={t} />
-            </>
-          )}
-          {modelRows.length > 0 && (
-            <>
-              <p className={styles.hint}>{t('usageByModel')}</p>
-              <UsageBars rows={modelRows} t={t} />
-            </>
-          )}
-        </>
-      )}
-
-      {usage.slots.length > 0 && (
-        <>
-          <p className={styles.hint}>{t('usageSlots')}</p>
-          {usage.slots.map(slot => (
-            <div key={slot.id} className={styles.choiceRow}>
-              <span className={styles.name}>{`${slot.active}/${slot.max}`}</span>
-              {slot.state === 'ok' ? (
-                <Tag tone="success">{stateLabel.ok}</Tag>
-              ) : (
-                <Tag>{stateLabel[slot.state]}</Tag>
-              )}
-            </div>
-          ))}
-        </>
-      )}
-
-      <p className={styles.hint}>
-        {t('usageNoQuota')}
-        {' '}
-        <a className={styles.link} href={OFFICIAL_USAGE_URL} target="_blank" rel="noreferrer">
-          {OFFICIAL_USAGE_URL}
-        </a>
-      </p>
-    </div>
   )
 }
 
@@ -1899,17 +1181,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
           {descText !== null && <span className={styles.desc}>{descText}</span>}
         </div>
         <div className={styles.headerAside}>
-          <a
-            className={styles.repoLink}
-            href={GITHUB_REPO_URL}
-            target="_blank"
-            rel="noreferrer"
-            title={GITHUB_REPO_URL}
-          >
-            <GitHubGlyph />
-            {t('repoStar')}
-            <StarGlyph />
-          </a>
+          <RepoLink t={t} />
           <Button variant="outline" size="sm" disabled={busy || loading} onClick={() => void refresh()}>
             {t('refresh')}
           </Button>
@@ -2048,35 +1320,7 @@ export function CodeArtsPluginCard({ t }: CodeArtsPluginCardInjected): React.Rea
                         </div>
                         <div className={styles.accDetail}>
                           <div className={styles.accDetailPad}>
-                          {credit !== undefined && (
-                            <div className={styles.quotaBlock}>
-                              <div className={styles.quotaRow}>
-                                <span className={styles.quotaMain}>
-                                  <strong className={styles.quotaValue}>
-                                    {c !== undefined ? formatCredits(c.total.remain) : '—'}
-                                  </strong>
-                                  {c !== undefined && (
-                                    <span className={styles.quotaLabel}>
-                                      {t('creditsTotal', { total: formatCredits(c.total.total) })}
-                                      {' · '}{t('creditsUsed', { used: formatCredits(c.total.used) })}
-                                    </span>
-                                  )}
-                                </span>
-                                {expiring > 0 && (
-                                  <span className={styles.expireBadge}>
-                                    {t('creditsExpiringLabel')} {formatCredits(expiring)}
-                                  </span>
-                                )}
-                              </div>
-                              {c !== undefined && <span className={styles.quotaProgress} aria-label={`${formatCredits(c.total.used)} / ${formatCredits(c.total.total)}`}>
-                                <span style={{ width: `${usedRatio}%` }} />
-                              </span>}
-                              <div className={styles.quotaMeta}>
-                                {c?.periodEnd !== undefined && <span>{t('creditsReset', { date: c.periodEnd })}</span>}
-                                {updated !== '' && <span>{t('creditsUpdated', { time: updated })}</span>}
-                              </div>
-                            </div>
-                          )}
+                          {credit !== undefined && <CreditQuotaBlock c={c} t={t} />}
                           <div className={styles.kv}>
                             <span>
                               {t('accountToday', {
