@@ -1079,12 +1079,14 @@ export function UsageSection({
         </>
       )}
 
-      <p className={styles.hint}>
-        {t('usageNoQuota')}{' '}
-        <a className={styles.link} href={officialUsageUrl} target="_blank" rel="noreferrer">
-          {officialUsageUrl}
-        </a>
-      </p>
+      {officialUsageUrl !== '' && (
+        <p className={styles.hint}>
+          {t('usageNoQuota')}{' '}
+          <a className={styles.link} href={officialUsageUrl} target="_blank" rel="noreferrer">
+            {officialUsageUrl}
+          </a>
+        </p>
+      )}
     </div>
   )
 }

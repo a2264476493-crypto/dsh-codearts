@@ -38,8 +38,6 @@ import { OFFICEACE_DOCK_REFRESH_EVENT } from './OfficeAceCreditDock.tsx'
 import { OFFICEACE_LOW_BALANCE_THRESHOLD } from './dock-line.ts'
 import styles from './CodeArtsPluginCard.module.css'
 
-/** 果办官方门户（纯字符串常量，避免从后端 credits.ts 引入 node:fs）。 */
-const OFFICEACE_PORTAL_URL = 'https://agentarts.huaweicloud.com/'
 const OFFICEACE_CONCURRENCY_API = '/api/officeace/concurrency'
 /** 与后端 `MAX_OFFICEACE_CONCURRENT_CAP` 保持一致（客户端不引后端模块以免混入 node 依赖）。 */
 const OA_MAX_CONCURRENCY_UI = 128
@@ -365,6 +363,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   const [loginPending, setLoginPending] = useState(false)
   const [reloginId, setReloginId] = useState<string | null>(null)
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const ledgerSectionRef = useRef<HTMLDivElement | null>(null)
 
   const [selection, setSelection] = useState<ModelSelectionDoc['selection'] | null>(null)
   const [draft, setDraft] = useState<string[]>([])
@@ -1154,22 +1153,24 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   const activeTab: CardTab = tabs.some(item => item.value === tab) ? tab : 'accounts'
 
   const accountLineOf = (account: OfficeAceAccountRow): string => {
-    const parts: string[] = []
+    const primary: string[] = []
     const stored = formatStored(account.storedAt)
-    if (stored !== '') parts.push(t('oaAccountStored', { time: stored }))
+    if (stored !== '') primary.push(t('oaAccountStored', { time: stored }))
     const loginExp = account.refreshExpiresAt
     if (typeof loginExp === 'number' && Number.isFinite(loginExp) && loginExp > 0) {
-      parts.push(loginExp <= Date.now()
+      primary.push(loginExp <= Date.now()
         ? t('oaAccountLoginExpired', { time: formatStored(loginExp) })
         : t('oaAccountLoginValidUntil', { time: formatStored(loginExp) }))
     }
+    const lines: string[] = []
+    if (primary.length > 0) lines.push(primary.join(' · '))
     const stsExp = account.expiresAt
     if (typeof stsExp === 'number' && Number.isFinite(stsExp) && stsExp > 0) {
-      parts.push(stsExp <= Date.now()
+      lines.push(stsExp <= Date.now()
         ? t('oaAccountStsExpired', { time: formatStored(stsExp) })
         : t('oaAccountStsExpires', { time: formatStored(stsExp) }))
     }
-    return parts.join(' · ')
+    return lines.join('\n')
   }
 
   const coolingLabelOf = (kind: string | undefined): string => {
@@ -1456,16 +1457,20 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                                       {t('oaMakeActive')}
                                     </button>
                                   )}
-                                  <a
+                                  <button
+                                    type="button"
                                     role="menuitem"
                                     className={styles.accountMenuItem}
-                                    href={OFFICEACE_PORTAL_URL}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    onClick={() => setTimeout(() => setAccountMenuFor(null), 0)}
+                                    onClick={() => {
+                                      setAccountMenuFor(null)
+                                      setTab('usage')
+                                      window.setTimeout(() => {
+                                        ledgerSectionRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+                                      }, 50)
+                                    }}
                                   >
                                     {t('creditsDetailLink')}
-                                  </a>
+                                  </button>
                                   <button
                                     type="button"
                                     role="menuitem"
@@ -1783,10 +1788,10 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
               <UsageSection
                 usage={usageOrEmpty(status?.usage)}
                 accounts={accounts}
-                officialUsageUrl={OFFICEACE_PORTAL_URL}
+                officialUsageUrl=""
                 t={t}
               />
-              <div className={styles.section} style={{ marginTop: 12 }}>
+              <div className={styles.section} style={{ marginTop: 12 }} ref={ledgerSectionRef}>
                 <div className={styles.sectionHead}>
                   <span className={styles.sectionLabel}>{t('oaLedgerTitle')}</span>
                   {ledgerAccounts.length > 0 && (
