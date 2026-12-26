@@ -5,7 +5,7 @@
  * 用量热力图与横条 / TabPanel / RepoLink），数据契约对齐 `/api/officeace/*` 路由。
  *
  * 与码道的差异（均来自果办上游本身的能力边界）：
- *  - 无粘贴 Token、无上游排队、无套餐外积分包购买链接（本地并发上限步进器已对齐码道）；
+ *  - 无粘贴 Token、无上游排队、无套餐外积分包购买链接（并发步进器与码道同款外观，数字支持键盘输入）；
  *  - 账号启停 + 切换当前账号（`Switch` 启用 + `⋯` 菜单切 active / 重登 / 删号）；
  *  - 额度「套餐到期」标的是套餐有效期 `periodEnd`（不是每日重置），另有「临期积分」提示；
  *  - 每日自动签到默认关闭（与码道一致）。
@@ -23,6 +23,7 @@ import {
   AccountCardView,
   CLAIM_ALL,
   ModelChoiceRow,
+  ModelSpecControl,
   NightDiscountBadge,
   RepoLink,
   TabPanel,
@@ -34,12 +35,105 @@ import {
 } from './CardShared.tsx'
 import type { CardTab, ClaimResponse, ModelChoice, ModelSelectionDoc, ModelTestResult, Translate } from './CardShared.tsx'
 import { OFFICEACE_DOCK_REFRESH_EVENT } from './OfficeAceCreditDock.tsx'
+import { OFFICEACE_LOW_BALANCE_THRESHOLD } from './dock-line.ts'
 import styles from './CodeArtsPluginCard.module.css'
 
 /** 果办官方门户（纯字符串常量，避免从后端 credits.ts 引入 node:fs）。 */
 const OFFICEACE_PORTAL_URL = 'https://agentarts.huaweicloud.com/'
 const OFFICEACE_CONCURRENCY_API = '/api/officeace/concurrency'
-const MAX_OA_CONCURRENCY_UI = 8
+/** 与后端 `MAX_OFFICEACE_CONCURRENT_CAP` 保持一致（客户端不引后端模块以免混入 node 依赖）。 */
+const OA_MAX_CONCURRENCY_UI = 128
+
+interface OfficeAceConcurrencyControlProps {
+  value: number
+  disabled: boolean
+  groupLabel: string
+  inputLabel: string
+  lessLabel: string
+  moreLabel: string
+  onSave: (next: number) => void
+}
+
+/**
+ * 果办并发步进器：外观与码道完全一致（− 数字 +），中间数字额外支持键盘直接输入。
+ * 输入过程只改本地草稿，回车/失焦/上下方向键才提交，避免输入「24」时先把「2」保存上去。
+ */
+function sanitizeOaConcurrencyDraft(raw: string): string {
+  // 兼容中文输入法全角数字（０-９），只保留 ASCII 数字，最多保留前 3 位（上限 128）。
+  const half = raw.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+  return half.replace(/[^\d]/g, '').slice(0, 3)
+}
+
+function OfficeAceConcurrencyControl(props: OfficeAceConcurrencyControlProps) {
+  const { value, disabled, groupLabel, inputLabel, lessLabel, moreLabel, onSave } = props
+  const [text, setText] = useState(() => String(value))
+  const focusedRef = useRef(false)
+
+  useEffect(() => {
+    if (!focusedRef.current) setText(String(value))
+  }, [value])
+
+  const clamp = (n: number): number => Math.min(OA_MAX_CONCURRENCY_UI, Math.max(1, n))
+
+  function commitText(): void {
+    const parsed = Number.parseInt(text, 10)
+    const next = Number.isFinite(parsed) ? clamp(parsed) : value
+    setText(String(next))
+    if (next !== value) onSave(next)
+  }
+
+  return (
+    <span className={styles.concurrencyStepper} role="group" aria-label={groupLabel}>
+      <button
+        type="button"
+        className={styles.concurrencyButton}
+        aria-label={lessLabel}
+        disabled={disabled || value <= 1}
+        onClick={() => onSave(clamp(value - 1))}
+      >
+        −
+      </button>
+      <input
+        type="number"
+        min={1}
+        max={OA_MAX_CONCURRENCY_UI}
+        step={1}
+        inputMode="numeric"
+        className={styles.concurrencyValueInput}
+        aria-label={inputLabel}
+        disabled={disabled}
+        value={text}
+        onFocus={(e) => {
+          focusedRef.current = true
+          e.currentTarget.select()
+        }}
+        onChange={(e) => setText(sanitizeOaConcurrencyDraft(e.currentTarget.value))}
+        onBlur={() => {
+          focusedRef.current = false
+          commitText()
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            commitText()
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            setText(String(value))
+          }
+        }}
+      />
+      <button
+        type="button"
+        className={styles.concurrencyButton}
+        aria-label={moreLabel}
+        disabled={disabled || value >= OA_MAX_CONCURRENCY_UI}
+        onClick={() => onSave(clamp(value + 1))}
+      >
+        +
+      </button>
+    </span>
+  )
+}
 
 const STATUS_API = '/api/officeace/status'
 const ENABLED_MODELS_API = '/api/officeace/enabled-models'
@@ -60,8 +154,13 @@ interface ExtraModelChoice {
   ratio?: string
   nightDiscount?: boolean
   contextWindow: number
+  contextWindowDiscovered?: number
+  contextWindowOverride?: number
   maxTokens: number
+  maxTokensDiscovered?: number
+  maxTokensOverride?: number
   supportsImages: boolean
+  thinking?: { strengths: string[]; default?: string }
   available: boolean
   unavailableReason?: string
   enabled: boolean
@@ -75,6 +174,16 @@ interface ExtraSelectionDoc {
   choices: ExtraModelChoice[]
 }
 
+type WindowModelTarget = {
+  id: string
+  contextWindow?: number
+  contextWindowDiscovered?: number
+  contextWindowOverride?: number
+  maxTokens?: number
+  maxTokensDiscovered?: number
+  maxTokensOverride?: number
+}
+
 interface OfficeAceAccountRow {
   id: string
   name: string
@@ -84,12 +193,34 @@ interface OfficeAceAccountRow {
   enabled: boolean
   baseUrl?: string
   expiresAt?: number
+  refreshExpiresAt?: number
   storedAt?: number
+}
+
+interface OfficeAceUsageLedgerBucket {
+  at: number
+  credits: number
+  tokens: number
+}
+
+interface OfficeAceUsageLedgerDay {
+  date: string
+  credits: number
+  tokens: number
+}
+
+interface OfficeAceUsageLedger {
+  fetchedAt: number
+  todayCredits: number
+  todayTokens: number
+  days: OfficeAceUsageLedgerDay[]
+  buckets: OfficeAceUsageLedgerBucket[]
 }
 
 type OfficeAceSnapshot = CodeArtsCreditSnapshot & {
   expiringAt?: number
   planExpireAt?: number
+  usageLedger?: OfficeAceUsageLedger
 }
 
 interface OfficeAceCreditEntry {
@@ -139,6 +270,51 @@ interface OfficeAceStatus {
 type StatusPhase = 'loading' | 'ok' | 'failed'
 
 const oaLastTestResults: Record<string, ModelTestResult> = {}
+
+/** 积分消耗统一显示最多两位小数（35.172132 -> 35.17）；0 显示 0。 */
+function formatConsumedCredits(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  return String(Math.round(n * 100) / 100)
+}
+
+function formatCompactTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
+function windowTextOf(choice: WindowModelTarget, draft: string | undefined): string {
+  if (draft !== undefined) return draft
+  const value = choice.contextWindowOverride ?? choice.contextWindow
+  return value === undefined ? '' : String(value)
+}
+
+function outputTextOf(choice: WindowModelTarget, drafts: Record<string, string>): string {
+  const draft = drafts[choice.id]
+  if (draft !== undefined) return draft
+  return String(choice.maxTokensOverride ?? choice.maxTokens ?? '')
+}
+
+/** 额外型号能力小图标：与界面同色系单色线条，文字说明放在 title / aria-label。 */
+function ImageCapabilityIcon(): React.ReactElement {
+  return (
+    <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="1.6" y="2.2" width="8.8" height="7.6" rx="1.4" />
+      <circle cx="4.2" cy="4.5" r="0.9" />
+      <path d="M2.3 8.6l2.3-2.1 1.7 1.4 1.5-1.2 1.9 1.6" />
+    </svg>
+  )
+}
+
+function ThinkingCapabilityIcon(): React.ReactElement {
+  return (
+    <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4.2 6.9a2.8 2.8 0 114.2 0c-.5.5-.8 1-.8 1.5H5c0-.5-.3-1-.8-1.5z" />
+      <path d="M4.9 10.1h2.2" />
+    </svg>
+  )
+}
 
 function formatExpireShort(ts: number | undefined): string {
   if (ts === undefined || !Number.isFinite(ts)) return ''
@@ -223,9 +399,17 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   const [claimedIds, setClaimedIds] = useState<Record<string, boolean>>({})
   const [flagBusy, setFlagBusy] = useState<string | null>(null)
   const [accountMenuFor, setAccountMenuFor] = useState<string | null>(null)
+  const [labelEditingFor, setLabelEditingFor] = useState<string | null>(null)
+  const [labelDraft, setLabelDraft] = useState('')
+  const [labelSaving, setLabelSaving] = useState(false)
   // 果办自己的并发上限状态（本地 state，不共用码道 concurrency-store，避免两卡同时打开串值）。
-  const [concurrencyDefault, setConcurrencyDefault] = useState(2)
+  const [concurrencyDefault, setConcurrencyDefault] = useState(4)
   const [concurrencyCaps, setConcurrencyCaps] = useState<Record<string, number>>({})
+  /** 本地并发实时快照（GET /api/officeace/concurrency）：各号在飞数与等待队列。 */
+  const [concurrencyActive, setConcurrencyActive] = useState<Record<string, number>>({})
+  const [concurrencyWaiting, setConcurrencyWaiting] = useState(0)
+  const [concurrencyCooling, setConcurrencyCooling] = useState<string[]>([])
+  const [concurrencyCoolingDetails, setConcurrencyCoolingDetails] = useState<Record<string, { kind: string; remainingMs: number }>>({})
   const [concurrencySavingId, setConcurrencySavingId] = useState<string | null>(null)
   const [concurrencyError, setConcurrencyError] = useState<string | null>(null)
 
@@ -294,15 +478,51 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     }
   }, [applyExtraDoc])
 
+  interface OfficeAceConcurrencySnapshot {
+    default?: number
+    caps?: Record<string, number>
+    active?: Record<string, number>
+    waiting?: number
+    cooling?: string[]
+    coolingDetails?: { id?: string; kind?: string; remainingMs?: number }[]
+  }
+  const applyConcurrencySnapshot = (data: OfficeAceConcurrencySnapshot): void => {
+    if (typeof data.default === 'number') setConcurrencyDefault(data.default)
+    if (data.caps && typeof data.caps === 'object') setConcurrencyCaps({ ...data.caps })
+    if (data.active && typeof data.active === 'object') {
+      const active: Record<string, number> = {}
+      for (const [id, n] of Object.entries(data.active)) {
+        if (typeof n === 'number' && Number.isFinite(n) && n > 0) active[id] = Math.floor(n)
+      }
+      setConcurrencyActive(active)
+    }
+    if (typeof data.waiting === 'number' && Number.isFinite(data.waiting)) {
+      setConcurrencyWaiting(Math.max(0, Math.floor(data.waiting)))
+    }
+    if (Array.isArray(data.cooling)) {
+      setConcurrencyCooling(data.cooling.filter((id): id is string => typeof id === 'string'))
+    }
+    const details: Record<string, { kind: string; remainingMs: number }> = {}
+    if (Array.isArray(data.coolingDetails)) {
+      for (const entry of data.coolingDetails) {
+        if (typeof entry?.id !== 'string' || entry.id === '') continue
+        details[entry.id] = {
+          kind: typeof entry.kind === 'string' ? entry.kind : 'rate',
+          remainingMs: typeof entry.remainingMs === 'number' && Number.isFinite(entry.remainingMs)
+            ? Math.max(0, entry.remainingMs)
+            : 0,
+        }
+      }
+    }
+    setConcurrencyCoolingDetails(details)
+  }
   const refreshConcurrency = useCallback(async (): Promise<void> => {
     try {
       const res = await fetch(OFFICEACE_CONCURRENCY_API, { headers: { Accept: 'application/json' } })
       if (!res.ok) return
-      const data = (await res.json()) as { default?: number; caps?: Record<string, number> }
-      if (typeof data.default === 'number') setConcurrencyDefault(data.default)
-      if (data.caps && typeof data.caps === 'object') setConcurrencyCaps(data.caps)
+      applyConcurrencySnapshot((await res.json()) as OfficeAceConcurrencySnapshot)
     } catch {
-      /* 老后端没有这条路由时保持默认 2 */
+      /* 老后端没有这条路由时保持默认 4 */
     }
   }, [])
 
@@ -319,10 +539,9 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ id: accountId, value: next }),
       })
-      const data = (await res.json().catch(() => ({}))) as { default?: number; caps?: Record<string, number>; error?: string }
+      const data = (await res.json().catch(() => ({}))) as OfficeAceConcurrencySnapshot & { error?: string }
       if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`)
-      if (typeof data.default === 'number') setConcurrencyDefault(data.default)
-      if (data.caps && typeof data.caps === 'object') setConcurrencyCaps({ ...data.caps })
+      applyConcurrencySnapshot(data)
     } catch (error: unknown) {
       setConcurrencyCaps(previous)
       setConcurrencyError(error instanceof Error ? error.message : String(error))
@@ -331,6 +550,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     }
   }, [concurrencyCaps, concurrencyDefault, concurrencySavingId])
 
+  
   const refresh = useCallback(async (force = false): Promise<void> => {
     try {
       const res = await fetch(force ? `${STATUS_API}?force=1` : STATUS_API, { headers: { Accept: 'application/json' } })
@@ -352,6 +572,12 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     void refreshConcurrency()
   }, [refresh, loadSelection, refreshConcurrency])
 
+  // 顺手刷新：并发在飞数 / 本地等待队列是实时状态，卡片打开期间每 3 秒轻量轮询本机路由。
+  useEffect(() => {
+    const timer = window.setInterval(() => void refreshConcurrency(), 3_000)
+    return () => window.clearInterval(timer)
+  }, [refreshConcurrency])
+
   // 积分 / 用量本地账本定期刷新（只读缓存，不触发上游 force）
   useEffect(() => {
     const timer = window.setInterval(() => void refresh(false), 60_000)
@@ -363,13 +589,15 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     const id = windowOpenFor
     setWindowOpenFor(null)
     if (id === null) return
-    const choice = (selection?.choices ?? []).find(entry => entry.id === id)
+    const choice: WindowModelTarget | undefined =
+      (selection?.choices ?? []).find(entry => entry.id === id)
+      ?? (extraDoc?.choices ?? []).find(entry => entry.id === id)
     if (choice === undefined) return
     const winDraft = windowDrafts[id]
     if (winDraft !== undefined) void commitWindow(choice, winDraft)
     const outDraft = outputDrafts[id]
     if (outDraft !== undefined) void commitOutput(choice, outDraft)
-  }, [windowOpenFor, selection, windowDrafts, outputDrafts])
+  }, [windowOpenFor, selection, extraDoc, windowDrafts, outputDrafts])
 
   useEffect(() => {
     if (windowOpenFor === null) return
@@ -478,6 +706,26 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
       setMsg(error instanceof Error ? error.message : String(error))
     } finally {
       setFlagBusy(null)
+    }
+  }
+
+  async function saveAccountLabel(id: string): Promise<void> {
+    if (labelSaving) return
+    setLabelSaving(true)
+    setMsg(null)
+    try {
+      const res = await postJson(ACCOUNTS_API, { id, action: 'meta', label: labelDraft.trim() })
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string }
+        throw new Error(data.error ?? `HTTP ${res.status}`)
+      }
+      setLabelEditingFor(null)
+      setLabelDraft('')
+      await refresh(false)
+    } catch (error) {
+      setMsg(error instanceof Error ? error.message : String(error))
+    } finally {
+      setLabelSaving(false)
     }
   }
 
@@ -616,7 +864,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     })
   }
 
-  async function commitWindow(choice: ModelChoice, raw: string): Promise<void> {
+  async function commitWindow(choice: WindowModelTarget, raw: string): Promise<void> {
     if (windowCommitInFlight.current.has(choice.id)) return
     const base = choice.contextWindowDiscovered ?? choice.contextWindow
     const text = raw.trim()
@@ -639,9 +887,10 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     setWindowError(null)
     try {
       const res = await postJson(CONTEXT_WINDOW_API, { id: choice.id, window: target })
-      const data = (await res.json().catch(() => null)) as (ModelSelectionDoc & { error?: string }) | null
+      const data = (await res.json().catch(() => null)) as (ModelSelectionDoc & { error?: string; extra?: ExtraSelectionDoc }) | null
       if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`)
       if (data !== null && data.selection !== undefined) setSelection(data.selection)
+      if (data !== null && data.extra !== undefined) setExtraDoc(data.extra)
     } catch (error) {
       setWindowError(error instanceof Error ? error.message : String(error))
     } finally {
@@ -651,7 +900,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     }
   }
 
-  async function commitOutput(choice: ModelChoice, raw: string): Promise<void> {
+  async function commitOutput(choice: WindowModelTarget, raw: string): Promise<void> {
     if (outputCommitInFlight.current.has(choice.id)) return
     const base = choice.maxTokensDiscovered ?? choice.maxTokens
     const text = raw.trim()
@@ -674,9 +923,10 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     setWindowError(null)
     try {
       const res = await postJson(MAX_TOKENS_API, { id: choice.id, tokens: target })
-      const data = (await res.json().catch(() => null)) as (ModelSelectionDoc & { error?: string }) | null
+      const data = (await res.json().catch(() => null)) as (ModelSelectionDoc & { error?: string; extra?: ExtraSelectionDoc }) | null
       if (!res.ok) throw new Error(data?.error ?? `HTTP ${res.status}`)
       if (data !== null && data.selection !== undefined) setSelection(data.selection)
+      if (data !== null && data.extra !== undefined) setExtraDoc(data.extra)
     } catch (error) {
       setWindowError(error instanceof Error ? error.message : String(error))
     } finally {
@@ -865,6 +1115,13 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     return undefined
   }
 
+  const ledgerAccounts = accounts
+    .map(account => ({ account, ledger: creditFor(account.id)?.credits?.usageLedger }))
+    .filter((entry): entry is { account: OfficeAceAccountRow; ledger: OfficeAceUsageLedger } => entry.ledger !== undefined)
+
+  const extraSelectableIds = (extraDoc?.choices ?? []).filter(c => c.available).map(c => c.id)
+  const extraAllSelected = extraSelectableIds.length > 0 && extraSelectableIds.every(id => extraDraft.includes(id))
+
   const tabItems: Record<CardTab, SegmentedTab<CardTab>> = {
     accounts: {
       value: 'accounts',
@@ -899,12 +1156,28 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   const accountLineOf = (account: OfficeAceAccountRow): string => {
     const parts: string[] = []
     const stored = formatStored(account.storedAt)
-    if (stored !== '') parts.push(t('accountStored', { time: stored }))
-    const exp = account.expiresAt
-    if (typeof exp === 'number' && Number.isFinite(exp) && exp > 0) {
-      parts.push(exp <= Date.now() ? t('accountExpired', { time: formatStored(exp) }) : t('accountExpires', { time: formatStored(exp) }))
+    if (stored !== '') parts.push(t('oaAccountStored', { time: stored }))
+    const loginExp = account.refreshExpiresAt
+    if (typeof loginExp === 'number' && Number.isFinite(loginExp) && loginExp > 0) {
+      parts.push(loginExp <= Date.now()
+        ? t('oaAccountLoginExpired', { time: formatStored(loginExp) })
+        : t('oaAccountLoginValidUntil', { time: formatStored(loginExp) }))
+    }
+    const stsExp = account.expiresAt
+    if (typeof stsExp === 'number' && Number.isFinite(stsExp) && stsExp > 0) {
+      parts.push(stsExp <= Date.now()
+        ? t('oaAccountStsExpired', { time: formatStored(stsExp) })
+        : t('oaAccountStsExpires', { time: formatStored(stsExp) }))
     }
     return parts.join(' · ')
+  }
+
+  const coolingLabelOf = (kind: string | undefined): string => {
+    if (kind === 'rpm') return t('oaAccountCoolingRpm')
+    if (kind === 'rps') return t('oaAccountCoolingRps')
+    if (kind === 'concurrency') return t('oaAccountCoolingConcurrency')
+    if (kind === 'rate') return t('oaAccountCoolingRate')
+    return t('oaAccountCooling')
   }
 
   return (
@@ -974,6 +1247,10 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                   </p>
                 )}
 
+                {concurrencyWaiting > 0 && (
+                  <p className={styles.hint}>{t('oaConcurrencyWaiting', { count: concurrencyWaiting })}</p>
+                )}
+
                 <div className={styles.accList}>
                   {accounts.map((account, accountIndex) => {
                     const credit = creditFor(account.id)
@@ -981,13 +1258,37 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                     const c = snapshot?.credits
                     const planExpireAt = snapshot?.planExpireAt
                     const expiringAt = snapshot?.expiringAt
+                    const ledger = snapshot?.usageLedger
+                    const lowBalance = c !== undefined && c.total.remain > 0 && c.total.remain < OFFICEACE_LOW_BALANCE_THRESHOLD
                     const claimedToday = claimedIds[account.id] === true || snapshot?.welfare?.claimedToday === true
+                    const activeNow = concurrencyActive[account.id] ?? 0
+                    const capNow = concurrencyCaps[account.id] ?? concurrencyDefault
+                    const coolingDetail = concurrencyCoolingDetails[account.id]
+                    const coolingNow = coolingDetail !== undefined || concurrencyCooling.includes(account.id)
+                    const coolingLabel = coolingLabelOf(coolingDetail?.kind)
+                    const coolingHint = coolingNow && coolingDetail !== undefined && coolingDetail.remainingMs > 0
+                      ? t('oaAccountCoolingHint', {
+                        reason: coolingLabel,
+                        seconds: String(Math.max(1, Math.ceil(coolingDetail.remainingMs / 1000))),
+                        active: activeNow,
+                        cap: capNow,
+                      })
+                      : t('oaAccountConcurrencyLiveHint', { active: activeNow, cap: capNow })
+                    const loginExpired = typeof account.refreshExpiresAt === 'number'
+                      && Number.isFinite(account.refreshExpiresAt)
+                      && account.refreshExpiresAt > 0
+                      && account.refreshExpiresAt <= Date.now()
                     return (
                       <AccountCardView
                         key={account.id}
                         index={accountIndex}
                         name={account.name || account.id}
-                        titleTags={account.active ? <Tag tone="success">{t('oaCurrentAccount')}</Tag> : undefined}
+                        titleTags={(account.active || loginExpired) ? (
+                          <>
+                            {account.active && <Tag tone="success">{t('oaCurrentAccount')}</Tag>}
+                            {loginExpired && <Tag tone="warning">{t('oaAccountLoginExpiredTag')}</Tag>}
+                          </>
+                        ) : undefined}
                         planName={c?.planName}
                         preciseCredits
                         switchChecked={account.enabled}
@@ -1000,36 +1301,37 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                           <>
                             <span className={styles.accountConcurrencyInline}>
                               <span className={styles.accountConcurrencyLabel}>{t('concurrencyLabel')}</span>
-                              <Tooltip label={t('oaConcurrencyHint')} side="top" portal maxWidth={280}>
+                              <Tooltip label={t('oaConcurrencyHint')} side="top" portal maxWidth={300}>
                                 <span className={styles.concurrencyTip} tabIndex={0}>?</span>
                               </Tooltip>
-                              <span
-                                className={styles.concurrencyStepper}
-                                role="group"
-                                aria-label={`${account.name || account.id} ${t('concurrencyLabel')}`}
+                              <OfficeAceConcurrencyControl
+                                value={concurrencyCaps[account.id] ?? concurrencyDefault}
+                                disabled={concurrencySavingId !== null}
+                                groupLabel={`${account.name || account.id} ${t('concurrencyLabel')}`}
+                                inputLabel={`${account.name || account.id} ${t('concurrencyLabel')}`}
+                                lessLabel={t('concurrencyLess')}
+                                moreLabel={t('concurrencyMore')}
+                                onSave={next => void saveAccountConcurrency(account.id, next)}
+                              />
+                              <Tooltip
+                                label={coolingHint}
+                                side="top"
+                                portal
+                                maxWidth={280}
                               >
-                                <button
-                                  type="button"
-                                  className={styles.concurrencyButton}
-                                  aria-label={t('concurrencyLess')}
-                                  disabled={concurrencySavingId !== null || (concurrencyCaps[account.id] ?? concurrencyDefault) <= 1}
-                                  onClick={() => void saveAccountConcurrency(account.id, (concurrencyCaps[account.id] ?? concurrencyDefault) - 1)}
+                                <span
+                                  tabIndex={0}
+                                  className={coolingNow
+                                    ? styles.concurrencyCoolingTag
+                                    : activeNow >= capNow
+                                      ? styles.concurrencyMeterFull
+                                      : styles.concurrencyMeter}
                                 >
-                                  −
-                                </button>
-                                <span className={styles.concurrencyValue} aria-live="polite">
-                                  {concurrencyCaps[account.id] ?? concurrencyDefault}
+                                  {coolingNow
+                                    ? coolingLabel
+                                    : t('oaAccountConcurrencyLive', { active: activeNow, cap: capNow })}
                                 </span>
-                                <button
-                                  type="button"
-                                  className={styles.concurrencyButton}
-                                  aria-label={t('concurrencyMore')}
-                                  disabled={concurrencySavingId !== null || (concurrencyCaps[account.id] ?? concurrencyDefault) >= MAX_OA_CONCURRENCY_UI}
-                                  onClick={() => void saveAccountConcurrency(account.id, (concurrencyCaps[account.id] ?? concurrencyDefault) + 1)}
-                                >
-                                  +
-                                </button>
-                              </span>
+                              </Tooltip>
                             </span>
                             {!account.active && (
                               <Button
@@ -1050,11 +1352,61 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                         claimResult={claimResults[account.id]}
                         formatPeriod={date => t('oaPlanExpire', { date: planExpireAt !== undefined ? formatStored(planExpireAt).split(' ')[0] : date })}
                         extraQuotaMeta={
-                          (c?.total.expiring ?? 0) > 0 && expiringAt !== undefined ? (
-                            <span>{t('oaBonusExpireAt', { time: formatExpireShort(expiringAt) || formatStored(expiringAt) })}</span>
-                          ) : undefined
+                          <>
+                            {lowBalance && (
+                              <span style={{ color: 'var(--dsw-alias-state-warn-label, var(--dsw-alias-label-secondary))' }}>
+                                {t('oaLowBalanceInline', { threshold: String(OFFICEACE_LOW_BALANCE_THRESHOLD) })}
+                              </span>
+                            )}
+                            {(c?.total.expiring ?? 0) > 0 && expiringAt !== undefined ? (
+                              <span>{t('oaBonusExpireAt', { time: formatExpireShort(expiringAt) || formatStored(expiringAt) })}</span>
+                            ) : null}
+                            {ledger !== undefined && ledger.todayCredits > 0 && (
+                              <span>{t('oaTodayCreditsUsed', { credits: formatConsumedCredits(ledger.todayCredits) })}</span>
+                            )}
+                          </>
                         }
                         actionsSlot={
+                          labelEditingFor === account.id ? (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              <input
+                                type="text"
+                                className={styles.windowInput}
+                                style={{ width: 132, flex: 'none' }}
+                                maxLength={40}
+                                autoFocus
+                                placeholder={t('oaLabelPlaceholder')}
+                                aria-label={t('oaEditLabel')}
+                                value={labelDraft}
+                                disabled={labelSaving}
+                                onChange={(e) => setLabelDraft(e.currentTarget.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    void saveAccountLabel(account.id)
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault()
+                                    setLabelEditingFor(null)
+                                    setLabelDraft('')
+                                  }
+                                }}
+                              />
+                              <Button variant="primary" size="sm" disabled={labelSaving} onClick={() => void saveAccountLabel(account.id)}>
+                                {labelSaving ? t('saving') : t('oaLabelSave')}
+                              </Button>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={labelSaving}
+                                onClick={() => {
+                                  setLabelEditingFor(null)
+                                  setLabelDraft('')
+                                }}
+                              >
+                                {t('oaLabelCancel')}
+                              </Button>
+                            </span>
+                          ) : (
                           <>
                             <Button
                               className={styles.accountActionButton}
@@ -1079,6 +1431,18 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                               </Button>
                               {accountMenuFor === account.id && (
                                 <div className={styles.accountMenu} role="menu">
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className={styles.accountMenuItem}
+                                    onClick={() => {
+                                      setAccountMenuFor(null)
+                                      setLabelDraft(account.label ?? '')
+                                      setLabelEditingFor(account.id)
+                                    }}
+                                  >
+                                    {t('oaEditLabel')}
+                                  </button>
                                   {!account.active && (
                                     <button
                                       type="button"
@@ -1117,6 +1481,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                               )}
                             </span>
                           </>
+                          )
                         }
                         t={t}
                       />
@@ -1260,6 +1625,14 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                               {auditingExtra ? t('oaAuditRunning') : t('oaAuditModels')}
                             </Button>
                             <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={auditingExtra || savingExtra || !selection.writable || extraAllSelected || extraSelectableIds.length === 0}
+                              onClick={() => setExtraDraft(extraSelectableIds)}
+                            >
+                              {t('selectAll')}
+                            </Button>
+                            <Button
                               variant="primary"
                               size="sm"
                               disabled={savingExtra || !selection.writable}
@@ -1271,8 +1644,21 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                           <div className={styles.modelChoices}>
                             {extraDoc.choices.map((c) => {
                               const result = testResults[c.id]
+                              const choiceWindowOpen = windowOpenFor === c.id
+                              const imagesLabel = c.supportsImages ? t('modelImages') : undefined
+                              const thinkingLevels = c.thinking?.strengths ?? []
+                              const thinkingTitle = thinkingLevels.length > 0
+                                ? t('oaExtraThinkingTitle', {
+                                    levels: thinkingLevels.join(' / '),
+                                    default: c.thinking?.default ?? '—',
+                                  })
+                                : undefined
                               return (
-                                <div className={styles.choiceRow} key={c.id}>
+                                <div
+                                  className={[styles.choiceRow, styles.extraChoiceRow, choiceWindowOpen ? styles.choiceRowOpen : ''].filter(Boolean).join(' ')}
+                                  key={c.id}
+                                  title={c.name}
+                                >
                                   <Checkbox
                                     className={`${styles.check} ${styles.modelCheck}`}
                                     checked={extraDraft.includes(c.id)}
@@ -1280,43 +1666,91 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                                     onChange={(on: boolean) => setExtraEnabled(c.id, on)}
                                     label={c.name}
                                   />
-                                  {c.officialRatio && c.ratio !== undefined ? (
-                                    <span className={styles.modelMeta} style={{ gridColumn: 2 }}>
-                                      {c.nightDiscount === true && <NightDiscountBadge />}
-                                      {c.ratio}
-                                    </span>
-                                  ) : (
-                                    <input
-                                      type="number"
-                                      className={styles.windowInput}
-                                      style={{ gridColumn: 2, width: 64, flex: 'none' }}
-                                      min="0.01"
-                                      max="100"
-                                      step="0.01"
-                                      inputMode="decimal"
-                                      title={t('oaExtraCustomRatioTitle')}
-                                      aria-label={`${c.name} ${t('oaExtraCustomRatioTitle')}`}
-                                      placeholder={t('oaExtraCustomRatioPlaceholder')}
-                                      value={extraRatioDraft[c.id.trim().toLowerCase()] ?? ''}
-                                      disabled={!selection.writable || savingExtra}
-                                      onChange={(e) => {
-                                        const val = e.currentTarget.value
-                                        const key = c.id.trim().toLowerCase()
-                                        setExtraRatioDraft(cur => ({ ...cur, [key]: val }))
-                                      }}
-                                    />
-                                  )}
-                                  <span className={styles.choiceTail}>
-                                    {!c.available && (
-                                      <span title={c.unavailableReason ?? t('oaExtraStatusUnavailable')}>
-                                        <Tag tone="warning">{t('oaExtraStatusUnavailable')}</Tag>
-                                      </span>
-                                    )}
-                                    {result !== undefined && (
+                                  <ModelSpecControl
+                                    label={c.name}
+                                    spec={c}
+                                    writable={selection.writable}
+                                    windowOpen={choiceWindowOpen}
+                                    windowText={windowTextOf(c, windowDrafts[c.id])}
+                                    outputText={outputTextOf(c, outputDrafts)}
+                                    windowSaving={windowSaving === c.id}
+                                    outputSaving={outputSaving === c.id}
+                                    onWindowOpen={() => {
+                                      if (choiceWindowOpen) {
+                                        closeWindow()
+                                        return
+                                      }
+                                      if (windowOpenFor !== null) closeWindow()
+                                      setWindowOpenFor(c.id)
+                                    }}
+                                    onRequestClose={() => closeWindow()}
+                                    onWindowDraft={value => setWindowDrafts(current => ({ ...current, [c.id]: value }))}
+                                    onWindowCommit={raw => void commitWindow(c, raw)}
+                                    onOutputDraft={value => setOutputDrafts(current => ({ ...current, [c.id]: value }))}
+                                    onOutputCommit={raw => void commitOutput(c, raw)}
+                                    t={t}
+                                    compact
+                                  />
+                                  <span className={styles.choiceInfo}>
+                                    {result !== undefined ? (
                                       <span title={result.ms === undefined ? result.message : `${result.message}（${result.ms} ms）`}>
                                         <Tag tone={result.ok ? 'success' : 'warning'}>{result.ok ? t('testOk') : t('testFailed')}</Tag>
                                       </span>
+                                    ) : (!c.available && (
+                                      <span title={c.unavailableReason ?? t('oaExtraStatusUnavailable')}>
+                                        <Tag tone="warning">{t('oaExtraStatusUnavailable')}</Tag>
+                                      </span>
+                                    ))}
+                                    {imagesLabel !== undefined && (
+                                      <span
+                                        className={`${styles.modelMeta} ${styles.metaIcon}`}
+                                        title={imagesLabel}
+                                        aria-label={imagesLabel}
+                                        role="img"
+                                      >
+                                        <ImageCapabilityIcon />
+                                      </span>
                                     )}
+                                    {thinkingLevels.length > 0 && (
+                                      <span
+                                        className={`${styles.modelMeta} ${styles.metaIcon}`}
+                                        title={thinkingTitle}
+                                        aria-label={thinkingTitle}
+                                        role="img"
+                                      >
+                                        <ThinkingCapabilityIcon />
+                                      </span>
+                                    )}
+                                    {c.officialRatio && c.ratio !== undefined ? (
+                                      <span
+                                        className={styles.modelMeta}
+                                        title={c.nightDiscount === true ? '夜间优惠（该型号有分时段折扣）' : undefined}
+                                      >
+                                        {c.nightDiscount === true && <NightDiscountBadge />}
+                                        {c.ratio}
+                                      </span>
+                                    ) : (
+                                      <input
+                                        type="number"
+                                        className={`${styles.windowInput} ${styles.extraRatioInput}`}
+                                        min="0.01"
+                                        max="100"
+                                        step="0.01"
+                                        inputMode="decimal"
+                                        title={t('oaExtraCustomRatioTitle')}
+                                        aria-label={`${c.name} ${t('oaExtraCustomRatioTitle')}`}
+                                        placeholder={t('oaExtraCustomRatioPlaceholder')}
+                                        value={extraRatioDraft[c.id.trim().toLowerCase()] ?? ''}
+                                        disabled={!selection.writable || savingExtra}
+                                        onChange={(e) => {
+                                          const val = e.currentTarget.value
+                                          const key = c.id.trim().toLowerCase()
+                                          setExtraRatioDraft(cur => ({ ...cur, [key]: val }))
+                                        }}
+                                      />
+                                    )}
+                                  </span>
+                                  <span className={styles.choiceActions}>
                                     <Button
                                       variant="outline"
                                       size="sm"
@@ -1352,6 +1786,47 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                 officialUsageUrl={OFFICEACE_PORTAL_URL}
                 t={t}
               />
+              <div className={styles.section} style={{ marginTop: 12 }}>
+                <div className={styles.sectionHead}>
+                  <span className={styles.sectionLabel}>{t('oaLedgerTitle')}</span>
+                  {ledgerAccounts.length > 0 && (
+                    <span className={styles.count}>
+                      {t('oaLedgerUpdated', { time: formatClock(ledgerAccounts[0].ledger.fetchedAt) })}
+                    </span>
+                  )}
+                </div>
+                <p className={styles.hint}>{t('oaLedgerHint')}</p>
+                {ledgerAccounts.length === 0 ? (
+                  <p className={styles.hint}>{t('oaLedgerEmpty')}</p>
+                ) : (
+                  ledgerAccounts.map(({ account, ledger }) => (
+                    <div key={account.id} style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 8 }}>
+                      {accounts.length > 1 && <span className={styles.name}>{account.name || account.id}</span>}
+                      <span className={styles.statLine}>
+                        <span className={styles.statItem}>
+                          <span className={styles.statLabel}>{t('oaLedgerTodayLabel')}</span>
+                          <span className={styles.statValue}>{formatConsumedCredits(ledger.todayCredits)}</span>
+                          <span className={styles.statSub}>{t('oaLedgerTokens', { n: formatCompactTokens(ledger.todayTokens) })}</span>
+                        </span>
+                      </span>
+                      {ledger.days.length > 0 && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                          {ledger.days.map(day => (
+                            <div
+                              key={day.date}
+                              style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 12, lineHeight: '18px' }}
+                            >
+                              <span>{day.date}</span>
+                              <span>{t('oaLedgerDayRow', { credits: formatConsumedCredits(day.credits), tokens: formatCompactTokens(day.tokens) })}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+                <p className={styles.hint}>{t('oaLedgerSourceHint')}</p>
+              </div>
             </TabPanel>
 
             <TabPanel id={panelId('display')} labelledBy={tabId('display')} active={activeTab === 'display'}>

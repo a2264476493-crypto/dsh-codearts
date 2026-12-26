@@ -32,6 +32,7 @@ import {
   claimOutcomeOf,
   loadOfficeAceCredits,
   parseOfficeAceSubscription,
+  parseOfficeAceUsageLedger,
 } from '../src/officeace/credits.ts'
 import {
   clearOfficeAceUnavailable,
@@ -384,6 +385,66 @@ describe('officeace subscription parsing & claim outcome', () => {
     expect(bizErr.message).toContain('activity ended')
   })
 
+  it('parseOfficeAceUsageLedger groups hourly buckets into local days and ignores malformed items', () => {
+    const now = new Date(2026, 11, 26, 14, 30, 0).getTime()
+    const t1 = new Date(2026, 11, 26, 12, 0, 0).toISOString()
+    const t2 = new Date(2026, 11, 26, 9, 0, 0).toISOString()
+    const t3 = new Date(2026, 11, 25, 18, 0, 0).toISOString()
+    const raw = {
+      items: [
+        { created_at: t1, consumed_amount: '2.427554', total_token: 227893 },
+        { created_at: t2, consumed_amount: '21.113149', total_token: 72231 },
+        { created_at: t3, consumed_amount: '0.136876', total_token: 16317 },
+        { created_at: 'bad', consumed_amount: '9', total_token: 1 },
+        null,
+      ],
+    }
+    const ledger = parseOfficeAceUsageLedger(raw, now)
+    expect(ledger).toBeDefined()
+    expect(ledger?.todayCredits).toBeCloseTo(23.540703, 6)
+    expect(ledger?.todayTokens).toBe(300124)
+    expect(ledger?.days.map(d => d.date)).toEqual(['2026-12-26', '2026-12-25'])
+    expect(ledger?.days[1]?.credits).toBeCloseTo(0.136876, 6)
+    expect(ledger?.days[1]?.tokens).toBe(16317)
+    expect(ledger?.buckets.map(b => b.at)).toEqual([Date.parse(t3), Date.parse(t2), Date.parse(t1)])
+    // 接口报错/缺 items 时不给空账本，避免把「没拿到」误报成「今日 0 消耗」。
+    expect(parseOfficeAceUsageLedger({ error_code: 'x', error_msg: 'boom' })).toBeUndefined()
+    expect(parseOfficeAceUsageLedger(null)).toBeUndefined()
+  })
+
+  it('loadOfficeAceCredits attaches official usage ledger and still succeeds when usage API fails', async () => {
+    const acct = makeAccount('usage-ok')
+    const now = Date.now()
+    const sub = {
+      skus: [{ sku_name: '个人体验版', sku_code: 'officeace.personal.package.trial', subscribe_status: 'SUBSCRIBED' }],
+      bonus_skus: [{ activity_id: 'bonus-daily-checkin-2026', cbc_resource_id: 'bonus:daily', points: '50', current_value: '3', status: 'SUBSCRIBED', effective_time: new Date(now - 3600_000).toISOString(), expired_time: new Date(now + 6 * 3600_000).toISOString() }],
+    }
+    const realFetch = globalThis.fetch
+    let usageOk = true
+    vi.stubGlobal('fetch', (async (input: unknown) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.endsWith('/v1/subscription/usage')) {
+        if (!usageOk) return new Response(JSON.stringify({ error_code: 'OfficeAce.11020001' }), { status: 500 })
+        return new Response(JSON.stringify({ items: [{ created_at: new Date(now).toISOString(), consumed_amount: '3.5', total_token: 1234 }] }), { status: 200 })
+      }
+      if (url.endsWith('/v1/subscription')) return new Response(JSON.stringify(sub), { status: 200 })
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+    try {
+      const withLedger = await loadOfficeAceCredits(acct)
+      expect(withLedger.usageLedger?.todayCredits).toBeCloseTo(3.5, 6)
+      expect(withLedger.usageLedger?.todayTokens).toBe(1234)
+      expect(withLedger.credits.total.remain).toBeCloseTo(47, 6)
+
+      usageOk = false
+      const withoutLedger = await loadOfficeAceCredits(acct)
+      expect(withoutLedger.usageLedger).toBeUndefined()
+      expect(withoutLedger.credits.total.remain).toBeCloseTo(47, 6)
+    } finally {
+      vi.stubGlobal('fetch', realFetch)
+    }
+  })
+
   it('loadOfficeAceCredits throws friendly relogin message without upstream call when STS expired and unrefreshable', async () => {
     const expired = makeAccount('dead-sts', { expires: Date.now() - 60_000, refresh: '', dpopPrivateJwk: undefined })
     await expect(loadOfficeAceCredits(expired)).rejects.toThrow('登录凭证已过期')
@@ -591,6 +652,16 @@ describe('officeace routes (isolated temp DSH_HOME)', () => {
     writeOfficeAceAccount(makeAccount('b'), { activate: false })
     const fc = fakeCache()
     const h = accountsHandler(baseDeps({ creditsCache: fc.cache }), new Map())
+
+    const list = fakeRes()
+    await h(fakeReq('GET', '/api/officeace/accounts'), list as never)
+    expect(list.statusCode).toBe(200)
+    const listed = JSON.parse(list.body).accounts as Record<string, unknown>[]
+    expect(listed.find(a => a.id === 'a')).toMatchObject({
+      expiresAt: expect.any(Number),
+      refreshExpiresAt: expect.any(Number),
+      storedAt: expect.any(Number),
+    })
 
     const sw = fakeRes()
     await h(fakeReq('POST', '/api/officeace/accounts', { action: 'switch', id: 'b' }), sw as never)
@@ -993,8 +1064,10 @@ describe('officeace extra model context menu metadata', () => {
 
     const rows = buildOfficeAceExtraSelectionPayload(
       [{
-        id: 'glm-5.4', name: 'GLM-5.4 · x0.49', contextWindow: 300_000, maxTokens: 131_072,
-        contextWindowDiscovered: 1_000_000, contextWindowKnown: true,
+        id: 'glm-5.4', name: 'GLM-5.4 · x0.49', contextWindow: 300_000, maxTokens: 65_536,
+        contextWindowDiscovered: 1_000_000, maxTokensDiscovered: 131_072, contextWindowKnown: true,
+        supportsImages: true,
+        thinking: { strengths: ['low', 'high', 'max'], default: 'low' },
       } as any],
       ['glm-5.4'],
       { 'glm-5.4': 0.49 },
@@ -1006,8 +1079,58 @@ describe('officeace extra model context menu metadata', () => {
       contextWindow: 300_000,
       contextWindowDiscovered: 1_000_000,
       contextWindowOverride: 300_000,
+      maxTokens: 65_536,
+      maxTokensDiscovered: 131_072,
+      maxTokensOverride: 65_536,
+      supportsImages: true,
+      thinking: { strengths: ['low', 'high', 'max'], default: 'low' },
       enabled: true,
     })
+  })
+
+  it('context-window and max-tokens handlers include refreshed extra choices', async () => {
+    const deps = baseDeps({
+      extraModels: () => [
+        { id: 'glm-5.4', name: 'GLM-5.4', contextWindow: 512_000, maxTokens: 32_768, supportsImages: false } as never,
+      ],
+    })
+    const ctxRes = fakeRes()
+    await contextWindowHandler(deps)(fakeReq('POST', '/api/officeace/context-window', { id: 'glm-5.4', window: 512000 }), ctxRes as never)
+    expect(JSON.parse(ctxRes.body).extra.choices[0]).toMatchObject({ id: 'glm-5.4', contextWindow: 512_000, maxTokens: 32_768 })
+
+    const maxRes = fakeRes()
+    await maxTokensHandler(deps)(fakeReq('POST', '/api/officeace/max-tokens', { id: 'glm-5.4', tokens: 32768 }), maxRes as never)
+    expect(JSON.parse(maxRes.body).extra.choices[0]).toMatchObject({ id: 'glm-5.4', maxTokens: 32_768 })
+  })
+})
+
+describe('officeace composer hint', () => {
+  it('shows local queue waiting hint only while officeace provider is active', async () => {
+    const { pickComposerHint } = await import('../src/client/CodeArtsComposerHint.tsx')
+    const live = await import('../src/client/live-store.ts')
+    const fakeWindow = {
+      setInterval: () => 1,
+      clearInterval: () => {},
+    }
+    vi.stubGlobal('window', fakeWindow)
+    vi.stubGlobal('fetch', (async (input: unknown) => {
+      const url = String(input)
+      if (url.endsWith('/api/officeace/status')) return Response.json({ status: 'signed-in' })
+      if (url.endsWith('/api/officeace/concurrency')) return Response.json({ waiting: 2 })
+      return new Response('', { status: 404 })
+    }) as typeof fetch)
+    const stop = live.startLive()
+    try {
+      const t = (key: string): string => key
+      expect(pickComposerHint(t)).toBeNull()
+      live.setOfficeAceLiveActive(true)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(pickComposerHint(t)).toBe('oaPlaceholderQueued')
+      live.setOfficeAceLiveActive(false)
+      expect(pickComposerHint(t)).toBeNull()
+    } finally {
+      stop()
+    }
   })
 })
 
@@ -1026,37 +1149,60 @@ describe('officeace concurrency limit', () => {
     })
     await new Promise((r) => setTimeout(r, 30))
     expect(secondAcquired).toBe(false)
+    expect(limiter.waitingCount()).toBe(1)
     first!.release()
     first!.release() // 幂等 release，不会把计数减成负数
     const second = await secondPromise
     expect(second?.id).toBe('a')
     expect(limiter.activeCount('a')).toBe(1)
+    expect(limiter.waitingCount()).toBe(0)
     second!.release()
 
     // a 撞上游并发超限冷却时，同批优先选冷却外的 b；b 也满/冷却则等待超时返回 null
-    limiter.noteUpstreamCap('a', 5_000)
+    limiter.noteUpstreamCap('a', 5_000, 'rpm')
+    expect(limiter.coolingIds()).toEqual(['a'])
+    const details = limiter.coolingDetails()
+    expect(details).toHaveLength(1)
+    expect(details[0]).toMatchObject({ id: 'a', kind: 'rpm' })
+    expect(details[0]?.remainingMs ?? 0).toBeGreaterThan(0)
+    expect(details[0]?.remainingMs ?? 0).toBeLessThanOrEqual(5_000)
     const fromB = await limiter.acquire(['a', 'b'], { maxWaitMs: 200 })
     expect(fromB?.id).toBe('b')
     limiter.noteUpstreamCap('b', 5_000)
+    expect(new Set(limiter.coolingIds())).toEqual(new Set(['a', 'b']))
     const none = await limiter.acquire(['a', 'b'], { maxWaitMs: 50 })
     expect(none).toBeNull()
+    expect(limiter.waitingCount()).toBe(0)
     fromB!.release()
   })
 
-  it('concurrencyHandler persists per-account caps with 1..16 validation and reset via null', async () => {
+  it('concurrencyHandler persists per-account caps with 1..128 validation and reset via null', async () => {
     const { concurrencyHandler, OFFICEACE_CONCURRENCY_PATH } = await import('../src/officeace/routes.ts')
-    const handler = concurrencyHandler(baseDeps({ activeConcurrency: () => ({ 'acc-1': 1 }) }))
+    const handler = concurrencyHandler(baseDeps({
+      activeConcurrency: () => ({ 'acc-1': 1 }),
+      waitingConcurrency: () => 2,
+      coolingConcurrency: () => ['acc-2'],
+      coolingConcurrencyDetails: () => [{ id: 'acc-2', kind: 'rpm', remainingMs: 12_000 }],
+    }))
     const getRes = fakeRes()
     await handler(fakeReq('GET', OFFICEACE_CONCURRENCY_PATH), getRes as never)
     expect(getRes.statusCode).toBe(200)
-    expect(JSON.parse(getRes.body)).toMatchObject({ default: 2, caps: {}, active: { 'acc-1': 1 }, writable: true })
+    expect(JSON.parse(getRes.body)).toMatchObject({
+      default: 4,
+      caps: {},
+      active: { 'acc-1': 1 },
+      waiting: 2,
+      cooling: ['acc-2'],
+      coolingDetails: [{ id: 'acc-2', kind: 'rpm', remainingMs: 12_000 }],
+      writable: true,
+    })
 
     const postRes = fakeRes()
-    await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { id: 'acc-1', value: 6 }), postRes as never)
+    await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { id: 'acc-1', value: 64 }), postRes as never)
     expect(postRes.statusCode).toBe(200)
-    expect(JSON.parse(postRes.body).caps['acc-1']).toBe(6)
+    expect(JSON.parse(postRes.body).caps['acc-1']).toBe(64)
 
-    for (const bad of [0, 17, 1.5, '3']) {
+    for (const bad of [0, 129, 1.5, '3']) {
       const badRes = fakeRes()
       await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { id: 'acc-1', value: bad }), badRes as never)
       expect(badRes.statusCode).toBe(400)
@@ -1065,6 +1211,17 @@ describe('officeace concurrency limit', () => {
     const clearRes = fakeRes()
     await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { id: 'acc-1', value: null }), clearRes as never)
     expect(JSON.parse(clearRes.body).caps['acc-1']).toBeUndefined()
+
+    // 全局默认并发：{"default": n}，独立于单账号覆盖
+    const defaultRes = fakeRes()
+    await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { default: 8 }), defaultRes as never)
+    expect(defaultRes.statusCode).toBe(200)
+    expect(JSON.parse(defaultRes.body)).toMatchObject({ default: 8, waiting: 2, cooling: ['acc-2'] })
+    for (const bad of [0, 129, 1.5, '3']) {
+      const badDefaultRes = fakeRes()
+      await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { default: bad }), badDefaultRes as never)
+      expect(badDefaultRes.statusCode).toBe(400)
+    }
   })
 
   it('shim holds per-account slot for the whole SSE stream and queues concurrent requests locally', async () => {
@@ -1168,4 +1325,292 @@ describe('officeace concurrency limit', () => {
       await shim.close()
     }
   })
+
+  it('officeAceRateLimitKind distinguishes per-second RPS, per-minute RPM and non-429', async () => {
+    const { officeAceRateLimitKind } = await import('../src/officeace/concurrency.ts')
+    expect(officeAceRateLimitKind(429, '{"error":{"code":"ModelArts.81101","message":"The rate limit 1 per second has been exceeded"}}')).toBe('rps')
+    expect(officeAceRateLimitKind(429, 'data:{"error":{"code":"ModelArts.81101","message":"The rate limit 1 per minute has been exceeded"}}')).toBe('rpm')
+    expect(officeAceRateLimitKind(429, '{"error":{"code":"TM.00001041"}}')).toBeNull()
+    expect(officeAceRateLimitKind(500, 'rate limit per second')).toBeNull()
+  })
+
+  it('shim retries per-second RPS 429 inside one local slot and delivers final 200 stream', async () => {
+    const { writeOfficeAceSettings } = await import('../src/officeace/store.ts')
+    writeOfficeAceSettings({ maxConcurrentPerAccount: 2 })
+    const a1 = makeAccount('acc-one')
+    writeOfficeAceAccount(a1)
+
+    const realFetch = globalThis.fetch
+    let upCalls = 0
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      if (url.endsWith('/chat/completions')) {
+        upCalls += 1
+        if (upCalls <= 2) {
+          return new Response(JSON.stringify({ error: { code: 'ModelArts.81101', message: 'The rate limit 1 per second has been exceeded' } }), { status: 429 })
+        }
+        return new Response('data: {"choices":[],"usage":{"total_tokens":11}}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+
+    const shim = createOfficeAceShim({ getAccount: () => a1, logger: { warn: () => {} } })
+    try {
+      await shim.ready
+      const res = await realFetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${shim.token()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      })
+      expect(res.status).toBe(200)
+      expect(await res.text()).toContain('[DONE]')
+      expect(upCalls).toBe(3)
+    } finally {
+      await shim.close()
+    }
+  }, 20_000)
+
+  it('shim fails over on HTTP 5xx and cools the account on per-minute 429 without hammering upstream', async () => {
+    const a1 = makeAccount('acc-one')
+    const a2 = makeAccount('acc-two')
+    writeOfficeAceAccount(a1)
+    writeOfficeAceAccount(a2, { activate: false })
+
+    const realFetch = globalThis.fetch
+    const seen: string[] = []
+    let mode: '5xx' | 'rpm' = '5xx'
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      if (url.endsWith('/chat/completions')) {
+        const auth = String(init?.headers && (init.headers as Record<string, string>).Authorization)
+        seen.push(auth)
+        if (mode === '5xx') {
+          if (auth === basicHeader(a1)) return new Response(JSON.stringify({ error: { message: 'gateway boom' } }), { status: 503 })
+          return new Response('data: {"choices":[],"usage":{"total_tokens":5}}\n\ndata: [DONE]\n\n', {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          })
+        }
+        if (auth === basicHeader(a1)) {
+          return new Response(JSON.stringify({ error: { code: 'ModelArts.81101', message: 'The rate limit 1 per minute has been exceeded' } }), {
+            status: 429,
+            headers: { 'Retry-After': '30' },
+          })
+        }
+        return new Response('data: {"choices":[],"usage":{"total_tokens":5}}\n\ndata: [DONE]\n\n', {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+
+    const shim = createOfficeAceShim({ getAccount: () => a1, logger: { warn: () => {} } })
+    const call = (): Promise<Response> =>
+      realFetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${shim.token()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      })
+    try {
+      await shim.ready
+      // HTTP 5xx 与限流一样换下一个启用账号，而不是直接把 503 甩给用户。
+      let res = await call()
+      await res.text()
+      expect(res.status).toBe(200)
+      expect(seen).toEqual([basicHeader(a1), basicHeader(a2)])
+
+      // 分钟级 429：a1 被登记 30s 冷却后本次换到 a2；紧接着的下一请求直接走 a2，不再先撞 a1。
+      mode = 'rpm'
+      seen.length = 0
+      res = await call()
+      await res.text()
+      expect(res.status).toBe(200)
+      expect(seen).toEqual([basicHeader(a1), basicHeader(a2)])
+      seen.length = 0
+      res = await call()
+      await res.text()
+      expect(res.status).toBe(200)
+      expect(seen).toEqual([basicHeader(a2)])
+    } finally {
+      await shim.close()
+    }
+  })
+
+  it('shim returns retry-after for a single-account RPM 429 and queues instead of hammering while cooling', async () => {
+    const a1 = makeAccount('acc-rpm')
+    writeOfficeAceAccount(a1)
+
+    const realFetch = globalThis.fetch
+    let upCalls = 0
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      if (url.endsWith('/chat/completions')) {
+        upCalls += 1
+        return new Response(JSON.stringify({ error: { code: 'ModelArts.81101', message: 'The rate limit 1 per minute has been exceeded' } }), {
+          status: 429,
+          headers: { 'Retry-After': '30' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+
+    const shim = createOfficeAceShim({ getAccount: () => a1, logger: { warn: () => {} }, concurrencyMaxWaitMs: 120 })
+    const call = (): Promise<Response> =>
+      realFetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${shim.token()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      })
+    try {
+      await shim.ready
+      const first = await call()
+      expect(first.status).toBe(429)
+      expect(first.headers.get('retry-after')).toBe('30')
+      await first.text()
+      expect(upCalls).toBe(1)
+
+      // 冷却期内第二请求在本地排队超时后返回「并发槽位已满」，上游只被打了 1 次。
+      const second = await call()
+      expect(second.status).toBe(429)
+      expect(await second.text()).toContain('officeace_concurrency_limit')
+      expect(upCalls).toBe(1)
+    } finally {
+      await shim.close()
+    }
+  })
+
+  it('registerOfficeAce seeds catalog from disk snapshot offline and auto-retries failed boot fetch without wiping on empty', async () => {
+    const { writeOfficeAceModelSnapshot, readOfficeAceModelSnapshot } = await import('../src/officeace/store.ts')
+    writeOfficeAceModelSnapshot({
+      rawList: [
+        { id: 'glm-5.3-flash', context_length: 131_072 } as never,
+        { id: 'glm-5.3', context_length: 131_072 } as never,
+      ],
+      rates: { 'glm-5.3-flash': 0.08, 'glm-5.3': 0.79 },
+      rules: {},
+      savedAt: Date.now(),
+    })
+    expect(readOfficeAceModelSnapshot()?.rawList.length).toBe(2)
+    const acct = makeAccount('acc-snap')
+    writeOfficeAceAccount(acct)
+
+    const realFetch = globalThis.fetch
+    let networkUp = false
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      if (url.includes('/model-token-rates')) {
+        if (!networkUp) throw new Error('simulated cold-boot offline')
+        return new Response(JSON.stringify({
+          models: [
+            { model_name: 'glm-5.3-flash', cost_coefficient: 0.08 },
+            { model_name: 'glm-5.3', cost_coefficient: 0.79 },
+            { model_name: 'glm-5.4', cost_coefficient: 0.49 },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.endsWith('/models')) {
+        if (!networkUp) throw new Error('simulated cold-boot offline')
+        return new Response(JSON.stringify({ data: [{ id: 'glm-5.3-flash' }, { id: 'glm-5.3' }, { id: 'glm-5.4' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+
+    const { registerOfficeAce } = await import('../src/officeace/register.ts')
+    const handle = await registerOfficeAce({
+      llm: { registerAdapter: () => () => {}, registerConfigurableProviders: () => () => {} },
+      emit: () => {},
+      logger: { warn: () => {}, error: () => {} },
+      effect: () => {},
+    } as never, { settingsNs: {}, modelRetryDelaysMs: [50] })
+
+    try {
+      // 断网启动：快照立即把目录填上（主模型 2 个），不空着等用户点刷新。
+      expect(handle.catalog.current().length).toBeGreaterThanOrEqual(2)
+      expect(handle.mainCatalog().map((m) => m.id)).toEqual(expect.arrayContaining(['glm-5.3-flash', 'glm-5.3']))
+
+      // 网络恢复：自动重试链无需手动点刷新就把新主型号 glm-5.4 拉进来。
+      networkUp = true
+      await new Promise((r) => setTimeout(r, 350))
+      expect(handle.mainCatalog().map((m) => m.id)).toContain('glm-5.4')
+      expect(readOfficeAceModelSnapshot()?.rates['glm-5.4']).toBe(0.49)
+
+      // 模拟上游异常返回空 data：快照/现有列表不被清空。
+      vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+        if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+        if (url.includes('/model-token-rates')) return new Response(JSON.stringify({ models: [] }), { status: 200 })
+        if (url.endsWith('/models')) return new Response(JSON.stringify({ data: [] }), { status: 200 })
+        return new Response('not found', { status: 404 })
+      }) as typeof fetch)
+      await expect(handle.refreshModels()).rejects.toThrow()
+      expect(handle.mainCatalog().length).toBeGreaterThanOrEqual(3)
+    } finally {
+      handle.release()
+    }
+  }, 20_000)
+
+  it('registerOfficeAce refreshes models and official rates on the periodic timer', async () => {
+    const acct = makeAccount('acc-periodic')
+    writeOfficeAceAccount(acct)
+
+    const realFetch = globalThis.fetch
+    let phase = 1
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      if (url.includes('/model-token-rates')) {
+        const models = phase === 1
+          ? [{ model_name: 'glm-5.3', cost_coefficient: 0.79 }]
+          : [{ model_name: 'glm-5.3', cost_coefficient: 0.79 }, { model_name: 'glm-5.4', cost_coefficient: 0.49 }]
+        return new Response(JSON.stringify({ models }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.endsWith('/models')) {
+        const data = phase === 1 ? [{ id: 'glm-5.3' }] : [{ id: 'glm-5.3' }, { id: 'glm-5.4' }]
+        return new Response(JSON.stringify({ data }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+
+    const { registerOfficeAce } = await import('../src/officeace/register.ts')
+    let emitted = 0
+    const handle = await registerOfficeAce({
+      llm: { registerAdapter: () => () => {}, registerConfigurableProviders: () => () => {} },
+      emit: (event: string) => {
+        if (event === 'llm/models-updated') emitted += 1
+      },
+      logger: { warn: () => {}, error: () => {} },
+      effect: () => {},
+    } as never, { settingsNs: {}, modelRefreshIntervalMs: 100, modelRetryDelaysMs: [50] })
+
+    const waitFor = async (cond: () => boolean, ms = 2000): Promise<void> => {
+      const start = Date.now()
+      while (!cond()) {
+        if (Date.now() - start > ms) throw new Error('waitFor timeout')
+        await new Promise((r) => setTimeout(r, 20))
+      }
+    }
+    try {
+      await waitFor(() => handle.mainCatalog().some((m) => m.id === 'glm-5.3'))
+      expect(handle.mainCatalog().some((m) => m.id === 'glm-5.4')).toBe(false)
+      const before = emitted
+
+      phase = 2
+      await waitFor(() => handle.mainCatalog().some((m) => m.id === 'glm-5.4'))
+      expect(handle.rates()['glm-5.4']).toBe(0.49)
+      expect(emitted).toBeGreaterThan(before)
+    } finally {
+      handle.release()
+    }
+  }, 20_000)
 })

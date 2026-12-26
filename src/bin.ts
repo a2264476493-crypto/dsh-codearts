@@ -11,6 +11,7 @@
  *   dsh plugin --profile web exec dsh-codearts identity      # stable upstream user ids per account
  *   dsh plugin --profile web exec dsh-codearts identity --fix # merge duplicate entries onto them
  *   dsh plugin --profile web exec dsh-codearts doctor        # secret-free diagnostics
+ *   dsh plugin --profile web exec dsh-codearts officeace      # secret-free OfficeAce diagnostics
  *   dsh plugin --profile web exec dsh-codearts logout        # drop the plugin's credential
  *
  * `models` asks the upstream for the account's real catalog (built-in, limited-time
@@ -38,12 +39,26 @@ import { FALLBACK_CODEARTS_MODELS, isBenefitModel } from './catalog.ts'
 import { discoverModels } from './discovery.ts'
 import { fetchCallerIdentity } from './upstream.ts'
 import { CodeArtsUsageTracker, codeartsUsagePath } from './usage.ts'
+import {
+  officeAceAccountId,
+  officeAceAccountsPath,
+  officeAceAuthPath,
+  officeAceSettingsPath,
+  readActiveOfficeAceId,
+  readOfficeAceAccounts,
+  readOfficeAceAutoclaim,
+  readOfficeAceModelsConfig,
+  readOfficeAceModelSnapshot,
+  readOfficeAceSettings,
+  readOfficeAceUnavailable,
+} from './officeace/store.ts'
+import { officeAceUsageSnapshot } from './officeace/usage.ts'
 import { CODEARTS_VERSION } from './version.ts'
 
 /** Bumped when a `--json` document changes shape (5: identity backfill). */
 const JSON_SCHEMA_VERSION = 6
 
-type Action = 'doctor' | 'identity' | 'logout' | 'models' | 'status' | 'usage'
+type Action = 'doctor' | 'identity' | 'logout' | 'models' | 'officeace' | 'status' | 'usage'
 
 interface StatusOut {
   schemaVersion: number
@@ -411,6 +426,182 @@ async function doctor(jsonOutput: boolean): Promise<number> {
   return hints.length === 0 ? 0 : 1
 }
 
+interface OfficeAceDoctorAccount {
+  id: string
+  name: string
+  userName?: string
+  active: boolean
+  enabled: boolean
+  storedAt?: number
+  stsExpiresAt?: number
+  refreshExpiresAt?: number
+  stsExpired: boolean
+  loginExpired: boolean
+}
+
+interface OfficeAceDoctorOut {
+  schemaVersion: number
+  version: string
+  node: string
+  platform: string
+  accountsPath: string
+  accountsFileExists: boolean
+  legacyAuthFileExists: boolean
+  settingsPath: string
+  settings: ReturnType<typeof readOfficeAceSettings>
+  models: {
+    enabledCount: number | null
+    extraEnabled: string[]
+    extraRatioCount: number
+    unavailableCount: number
+    snapshotExists: boolean
+    snapshotSavedAt: number | null
+    snapshotModelCount: number
+    snapshotRateCount: number
+  }
+  autoClaim: {
+    lastDate?: string
+    lastOk?: boolean
+    lastAt?: number
+    accountsRecorded: number
+  }
+  usage: {
+    todayRequests: number
+    todayPromptTokens: number
+    todayCompletionTokens: number
+    allTimeRequests: number
+  }
+  accounts: OfficeAceDoctorAccount[]
+  hints: string[]
+  notes: string[]
+}
+
+async function officeaceDoctor(jsonOutput: boolean): Promise<number> {
+  const now = Date.now()
+  const accountsPath = officeAceAccountsPath()
+  const accounts = readOfficeAceAccounts()
+  const activeId = readActiveOfficeAceId()
+  const rows: OfficeAceDoctorAccount[] = accounts.map((account) => {
+    const id = officeAceAccountId(account)
+    const stsExpiresAt = typeof account.expires === 'number' && Number.isFinite(account.expires) && account.expires > 0
+      ? account.expires
+      : undefined
+    const refreshExpiresAt = typeof account.refreshExpiresAt === 'number'
+      && Number.isFinite(account.refreshExpiresAt)
+      && account.refreshExpiresAt > 0
+      ? account.refreshExpiresAt
+      : undefined
+    return {
+      id,
+      name: firstNonEmpty(account.label, account.userName, id),
+      ...(account.userName ? { userName: account.userName } : {}),
+      active: id === activeId,
+      enabled: account.enabled !== false,
+      ...(account.storedAt === undefined ? {} : { storedAt: account.storedAt }),
+      ...(stsExpiresAt === undefined ? {} : { stsExpiresAt }),
+      ...(refreshExpiresAt === undefined ? {} : { refreshExpiresAt }),
+      stsExpired: stsExpiresAt !== undefined && stsExpiresAt <= now,
+      loginExpired: refreshExpiresAt !== undefined && refreshExpiresAt <= now,
+    }
+  })
+
+  const settings = readOfficeAceSettings()
+  const modelConfig = readOfficeAceModelsConfig()
+  const unavailable = readOfficeAceUnavailable()
+  const snapshot = readOfficeAceModelSnapshot()
+  const autoclaim = readOfficeAceAutoclaim()
+  const usage = await officeAceUsageSnapshot()
+
+  const hints: string[] = []
+  if (rows.length === 0) {
+    hints.push('No OfficeAce account stored yet: sign in from Settings → CodeArts → OfficeAce.')
+  } else {
+    const loginsExpired = rows.filter(row => row.loginExpired)
+    if (loginsExpired.length > 0) {
+      hints.push(`${loginsExpired.length} account(s) have an expired refresh/login token; sign in again from the OfficeAce card.`)
+    }
+    if (rows.some(row => row.stsExpired) && loginsExpired.length === 0) {
+      hints.push('Some STS credentials have expired; they refresh automatically on the next OfficeAce request or a manual card refresh.')
+    }
+    if (!rows.some(row => row.enabled)) {
+      hints.push('All OfficeAce accounts are disabled in the card.')
+    }
+  }
+  if (!process.env.DSH_HOME) {
+    hints.push('DSH_HOME is unset; files fell back to ~/.dsh — set DSH_HOME if your harness lives elsewhere.')
+  }
+  const notes: string[] = [
+    'Live concurrency slots, cooling reasons and account credits are held in memory by the running plugin; check the OfficeAce card or bottom credit dock.',
+  ]
+
+  const out: OfficeAceDoctorOut = {
+    schemaVersion: JSON_SCHEMA_VERSION,
+    version: CODEARTS_VERSION,
+    node: process.version,
+    platform: `${process.platform} ${process.arch}`,
+    accountsPath,
+    accountsFileExists: existsSync(accountsPath),
+    legacyAuthFileExists: existsSync(officeAceAuthPath()),
+    settingsPath: officeAceSettingsPath(),
+    settings,
+    models: {
+      enabledCount: modelConfig.enabled === undefined ? null : modelConfig.enabled.length,
+      extraEnabled: modelConfig.extraEnabled,
+      extraRatioCount: Object.keys(modelConfig.extraRatios).length,
+      unavailableCount: Object.keys(unavailable).length,
+      snapshotExists: snapshot !== null,
+      snapshotSavedAt: snapshot?.savedAt ?? null,
+      snapshotModelCount: snapshot?.rawList.length ?? 0,
+      snapshotRateCount: snapshot === null ? 0 : Object.keys(snapshot.rates).length,
+    },
+    autoClaim: {
+      ...(autoclaim?.date === undefined ? {} : { lastDate: autoclaim.date }),
+      ...(autoclaim?.ok === undefined ? {} : { lastOk: autoclaim.ok }),
+      ...(autoclaim?.at === undefined ? {} : { lastAt: autoclaim.at }),
+      accountsRecorded: Object.keys(autoclaim?.accounts ?? {}).length,
+    },
+    usage: {
+      todayRequests: usage.today.requests,
+      todayPromptTokens: usage.today.promptTokens,
+      todayCompletionTokens: usage.today.completionTokens,
+      allTimeRequests: usage.allTime.requests,
+    },
+    accounts: rows,
+    hints,
+    notes,
+  }
+
+  if (jsonOutput) {
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n')
+    return hints.length === 0 ? 0 : 1
+  }
+
+  const stamp = (ms: number | undefined): string => ms === undefined ? '—' : new Date(ms).toISOString()
+  process.stdout.write(`dsh-codearts officeace ${out.version}  (node ${out.node}, ${out.platform})\n`)
+  process.stdout.write(`accounts: ${out.accountsPath} (file exists: ${out.accountsFileExists ? 'yes' : 'no'}, legacy: ${out.legacyAuthFileExists ? 'yes' : 'no'})\n`)
+  process.stdout.write(`  accounts: ${rows.length}\n`)
+  for (const row of rows) {
+    const tags = [row.active ? 'active' : '', row.enabled ? 'enabled' : 'disabled'].filter(Boolean).join(', ')
+    const login = row.loginExpired ? `login EXPIRED ${stamp(row.refreshExpiresAt)}` : `login until ${stamp(row.refreshExpiresAt)}`
+    const sts = row.stsExpired ? `STS expired ${stamp(row.stsExpiresAt)} (auto-refresh)` : `STS until ${stamp(row.stsExpiresAt)}`
+    process.stdout.write(`    - ${row.name}  (${row.id.slice(0, 12)}${row.id.length > 12 ? '…' : ''})  [${tags}]\n`)
+    process.stdout.write(`        ${login} · ${sts}\n`)
+  }
+  process.stdout.write(`settings: ${out.settingsPath}\n`)
+  process.stdout.write(`  ${JSON.stringify(settings)}\n`)
+  process.stdout.write(`models: enabled=${out.models.enabledCount ?? 'all'}, extra=${out.models.extraEnabled.length}, extraRatios=${out.models.extraRatioCount}, unavailable=${out.models.unavailableCount}, snapshot=${out.models.snapshotExists ? `${out.models.snapshotModelCount} models @ ${stamp(out.models.snapshotSavedAt ?? undefined)}` : 'none'}\n`)
+  process.stdout.write(`autoClaim: last=${out.autoClaim.lastDate ?? 'never'} (${out.autoClaim.lastOk === true ? 'ok' : out.autoClaim.lastOk === false ? 'failed' : 'n/a'}), recorded accounts=${out.autoClaim.accountsRecorded}\n`)
+  process.stdout.write(`usage: today ${out.usage.todayRequests} req (in ${out.usage.todayPromptTokens} / out ${out.usage.todayCompletionTokens} tokens), all-time ${out.usage.allTimeRequests} req\n`)
+  if (hints.length === 0) {
+    process.stdout.write('no issues found\n')
+  } else {
+    process.stdout.write('hints:\n')
+    for (const hint of hints) process.stdout.write(`  - ${hint}\n`)
+  }
+  for (const note of notes) process.stdout.write(`note: ${note}\n`)
+  return hints.length === 0 ? 0 : 1
+}
+
 async function logout(jsonOutput: boolean): Promise<number> {
   const accountsPath = codeartsAccountsPath()
   const removed = (await store().list()).length
@@ -430,10 +621,12 @@ async function main(): Promise<void> {
   const positional = args.filter(arg => !arg.startsWith('--'))
   const unknown = args.filter(arg => arg.startsWith('--') && arg !== '--json' && arg !== '--fix')
 
-  const raw = positional[0] ?? 'status'
-  const actions: readonly Action[] = ['doctor', 'identity', 'logout', 'models', 'status', 'usage']
+  const rawArg = positional[0] ?? 'status'
+  // 支持 `officeace doctor` 写法；单独 `officeace` 也等价于果办离线诊断。
+  const raw = rawArg === 'officeace' && positional[1] === 'doctor' ? 'officeace' : rawArg
+  const actions: readonly Action[] = ['doctor', 'identity', 'logout', 'models', 'officeace', 'status', 'usage']
   if (!actions.includes(raw as Action)) {
-    process.stderr.write(`dsh-codearts: expected doctor, identity, logout, models, status, or usage; got ${JSON.stringify(raw)}\n`)
+    process.stderr.write(`dsh-codearts: expected doctor, identity, logout, models, officeace, status, or usage; got ${JSON.stringify(raw)}\n`)
     process.exit(2)
   }
   if (unknown.length > 0) {
@@ -452,7 +645,9 @@ async function main(): Promise<void> {
           ? await models(jsonOutput)
           : action === 'usage'
             ? await usage(jsonOutput)
-            : await status(jsonOutput)
+            : action === 'officeace'
+              ? await officeaceDoctor(jsonOutput)
+              : await status(jsonOutput)
   process.exit(code)
 }
 

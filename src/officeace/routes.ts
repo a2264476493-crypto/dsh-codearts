@@ -41,6 +41,7 @@ import {
   setActiveOfficeAceAccount,
   setOfficeAceAccountEnabled,
   setOfficeAceContextWindowOverride,
+  setOfficeAceDefaultMaxConcurrent,
   setOfficeAceMaxTokensOverride,
   setOfficeAceMaxConcurrent,
   updateOfficeAceAccountMeta,
@@ -49,7 +50,7 @@ import {
   writeOfficeAceExtraSelection,
   writeOfficeAceSettings,
 } from './store.ts'
-import { MAX_OFFICEACE_CONCURRENT_CAP } from './concurrency.ts'
+import { DEFAULT_OFFICEACE_MAX_CONCURRENT, MAX_OFFICEACE_CONCURRENT_CAP } from './concurrency.ts'
 import { chatFetch } from './upstream.ts'
 import { probeOfficeAceVisionOnce } from './vision-probe.ts'
 import { officeAceUsageSnapshot, officeAceUsageTracker } from './usage.ts'
@@ -92,6 +93,11 @@ export interface OfficeAceRoutesDeps {
   creditsCache?: OfficeAceCreditCache
   usageSnapshot?: () => Promise<UsageSnapshot>
   activeConcurrency?: () => Record<string, number>
+  /** 本地并发队列里正在等待槽位的请求数。 */
+  waitingConcurrency?: () => number
+  /** 正在冷却避让中的账号 id 列表。 */
+  coolingConcurrency?: () => readonly string[]
+  coolingConcurrencyDetails?: () => readonly { id: string; kind: string; remainingMs: number }[]
   claimOne?: (account: OfficeAceAccount, cache: OfficeAceCreditCache) => Promise<OfficeAceClaimOutcome>
   startLogin?: typeof startLogin
   logger?: { warn(...args: unknown[]): void }
@@ -181,6 +187,7 @@ function accountRows(accounts: readonly OfficeAceAccount[], activeId: string | u
       enabled: a.enabled !== false,
       baseUrl: a.baseUrl || '',
       expiresAt: a.expires ?? 0,
+      ...(typeof a.refreshExpiresAt === 'number' && Number.isFinite(a.refreshExpiresAt) ? { refreshExpiresAt: a.refreshExpiresAt } : {}),
       ...(a.storedAt === undefined ? {} : { storedAt: a.storedAt }),
     }
   })
@@ -251,7 +258,10 @@ export interface OfficeAceExtraChoiceRow {
   contextWindowDiscovered?: number
   contextWindowOverride?: number
   maxTokens: number
+  maxTokensDiscovered?: number
+  maxTokensOverride?: number
   supportsImages: boolean
+  thinking?: { strengths: string[]; default?: string }
   /** 是否在不可用黑名单之外（false 表示实测无权限/模型不存在，禁止勾选）。 */
   available: boolean
   unavailableReason?: string
@@ -304,7 +314,12 @@ export function buildOfficeAceExtraSelectionPayload(
       ...(m.contextWindowDiscovered !== undefined ? { contextWindowDiscovered: m.contextWindowDiscovered } : {}),
       ...(m.contextWindowDiscovered !== undefined ? { contextWindowOverride: m.contextWindow } : {}),
       maxTokens: m.maxTokens,
+      ...(m.maxTokensDiscovered !== undefined ? { maxTokensDiscovered: m.maxTokensDiscovered } : {}),
+      ...(m.maxTokensDiscovered !== undefined ? { maxTokensOverride: m.maxTokens } : {}),
       supportsImages: m.supportsImages === true,
+      ...(m.thinking?.strengths !== undefined && m.thinking.strengths.length > 0
+        ? { thinking: { strengths: [...m.thinking.strengths], ...(m.thinking.default === undefined ? {} : { default: m.thinking.default }) } }
+        : {}),
       available,
       ...(u === undefined ? {} : { unavailableReason: u.reason }),
       enabled: available && extraSet.has(key),
@@ -390,6 +405,7 @@ export function statusHandler(deps: OfficeAceRoutesDeps) {
       modelCount: modelBadges.length,
       usageToday: usageSnap.today.requests,
       expiresAt: activeAccount?.expires ?? 0,
+      ...(typeof activeAccount?.refreshExpiresAt === 'number' ? { refreshExpiresAt: activeAccount.refreshExpiresAt } : {}),
       ...(activeAccount?.storedAt === undefined ? {} : { storedAt: activeAccount.storedAt }),
       lastAutoClaim: readOfficeAceAutoclaim() ?? null,
       showDock: s.showDock !== false,
@@ -565,7 +581,7 @@ export function contextWindowHandler(deps: OfficeAceRoutesDeps) {
       }
       setOfficeAceContextWindowOverride(id, window)
       deps.refreshLocal?.()
-      json(res, 200, { selection: selectionOfDeps(deps, undefined) })
+      json(res, 200, { selection: selectionOfDeps(deps, undefined), extra: extraSelectionOfDeps(deps) })
     } catch (error: unknown) {
       json(res, 500, { error: error instanceof Error ? error.message : String(error) })
     }
@@ -576,9 +592,12 @@ export function concurrencyHandler(deps: OfficeAceRoutesDeps) {
   const snapshot = () => {
     const s = readOfficeAceSettings()
     return {
-      default: s.maxConcurrentPerAccount ?? 2,
+      default: s.maxConcurrentPerAccount ?? DEFAULT_OFFICEACE_MAX_CONCURRENT,
       caps: { ...(s.maxConcurrentOverrides ?? {}) },
       active: deps.activeConcurrency?.() ?? {},
+      waiting: deps.waitingConcurrency?.() ?? 0,
+      cooling: [...(deps.coolingConcurrency?.() ?? [])],
+      coolingDetails: [...(deps.coolingConcurrencyDetails?.() ?? [])],
       writable: true,
     }
   }
@@ -588,8 +607,17 @@ export function concurrencyHandler(deps: OfficeAceRoutesDeps) {
     if (!sameOrigin(req)) return json(res, 403, { error: 'cross_origin_forbidden' })
     try {
       const body = await readJsonBody(req)
+      // 全局默认：{"default": number}（不传 id）。
+      if (body.id === undefined && body.default !== undefined) {
+        if (typeof body.default !== 'number' || !Number.isInteger(body.default)
+          || body.default < 1 || body.default > MAX_OFFICEACE_CONCURRENT_CAP) {
+          return json(res, 400, { error: `default must be an integer between 1 and ${MAX_OFFICEACE_CONCURRENT_CAP}` })
+        }
+        setOfficeAceDefaultMaxConcurrent(body.default)
+        return json(res, 200, snapshot())
+      }
       const id = typeof body.id === 'string' ? body.id.trim() : ''
-      if (id === '') return json(res, 400, { error: 'expected {"id": string, "value": number|null}' })
+      if (id === '') return json(res, 400, { error: 'expected {"default": number} or {"id": string, "value": number|null}' })
       let value: number | null = null
       if (body.value !== null && body.value !== undefined) {
         if (typeof body.value !== 'number' || !Number.isInteger(body.value)
@@ -623,7 +651,7 @@ export function maxTokensHandler(deps: OfficeAceRoutesDeps) {
       }
       setOfficeAceMaxTokensOverride(id, tokens)
       deps.refreshLocal?.()
-      json(res, 200, { selection: selectionOfDeps(deps, undefined) })
+      json(res, 200, { selection: selectionOfDeps(deps, undefined), extra: extraSelectionOfDeps(deps) })
     } catch (error: unknown) {
       json(res, 500, { error: error instanceof Error ? error.message : String(error) })
     }

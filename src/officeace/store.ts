@@ -9,10 +9,12 @@
  * @module dsh-codearts/officeace/store
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { OfficeAceAccount } from './protocol.ts'
+import type { OfficeAceRateRule } from './rates.ts'
+import type { GatewayModel } from './upstream.ts'
 
 function home(): string {
   return process.env.DSH_HOME && process.env.DSH_HOME.length > 0 ? process.env.DSH_HOME : join(homedir(), '.dsh')
@@ -339,7 +341,7 @@ export interface OfficeAceSettings {
   contextWindowOverrides?: Record<string, number>
   /** 按模型覆盖最大输出 tokens。 */
   maxTokensOverrides?: Record<string, number>
-  /** 默认每账号并发上限（1–16，缺省 2，与码道默认一致）。 */
+  /** 本地默认每账号保护并发上限（1–128，缺省 4；上游实测 100 路并发流可全放行，非上游硬限制）。 */
   maxConcurrentPerAccount?: number
   /** 按账号 id 覆盖并发上限（账号卡步进器写入，立即生效）。 */
   maxConcurrentOverrides?: Record<string, number>
@@ -369,10 +371,10 @@ export function readOfficeAceSettings(): OfficeAceSettings {
     const maxOut = cleanNumberMap(raw.maxTokensOverrides, 10_000_000)
     if (maxOut !== undefined) out.maxTokensOverrides = maxOut
     if (typeof raw.maxConcurrentPerAccount === 'number' && Number.isInteger(raw.maxConcurrentPerAccount)
-      && raw.maxConcurrentPerAccount >= 1 && raw.maxConcurrentPerAccount <= 16) {
+      && raw.maxConcurrentPerAccount >= 1 && raw.maxConcurrentPerAccount <= 128) {
       out.maxConcurrentPerAccount = raw.maxConcurrentPerAccount
     }
-    const concCaps = cleanNumberMap(raw.maxConcurrentOverrides, 16)
+    const concCaps = cleanNumberMap(raw.maxConcurrentOverrides, 128)
     if (concCaps !== undefined) out.maxConcurrentOverrides = concCaps
     return out
   } catch {
@@ -389,7 +391,7 @@ export function writeOfficeAceSettings(patch: OfficeAceSettings): OfficeAceSetti
   if ('maxTokensOverrides' in patch && cleanNumberMap(patch.maxTokensOverrides, 10_000_000) === undefined) {
     delete next.maxTokensOverrides
   }
-  if ('maxConcurrentOverrides' in patch && cleanNumberMap(patch.maxConcurrentOverrides, 16) === undefined) {
+  if ('maxConcurrentOverrides' in patch && cleanNumberMap(patch.maxConcurrentOverrides, 128) === undefined) {
     delete next.maxConcurrentOverrides
   }
   try {
@@ -415,6 +417,60 @@ export function setOfficeAceContextWindowOverride(modelId: string, window: numbe
   if (window === null) delete map[key]
   else map[key] = Math.floor(window)
   return writeOfficeAceSettings({ contextWindowOverrides: map })
+}
+
+export function officeAceModelSnapshotPath(): string {
+  return join(home(), '.officeace-model-snapshot.json')
+}
+
+export interface OfficeAceModelSnapshot {
+  rawList: GatewayModel[]
+  rates: Record<string, number>
+  rules: Record<string, OfficeAceRateRule[]>
+  savedAt: number
+}
+
+/** 读最近一次成功的模型清单+倍率+分时规则快照（开机/断网时立即恢复目录用）。 */
+export function readOfficeAceModelSnapshot(): OfficeAceModelSnapshot | null {
+  try {
+    const p = officeAceModelSnapshotPath()
+    if (!existsSync(p)) return null
+    const raw = JSON.parse(readFileSync(p, 'utf8')) as Partial<OfficeAceModelSnapshot>
+    if (!Array.isArray(raw.rawList) || raw.rawList.length === 0) return null
+    const rawList = raw.rawList.filter(
+      (m): m is GatewayModel => Boolean(m && typeof m === 'object' && typeof (m as GatewayModel).id === 'string' && (m as GatewayModel).id.trim() !== ''),
+    )
+    if (rawList.length === 0) return null
+    const rates: Record<string, number> = {}
+    if (raw.rates && typeof raw.rates === 'object') {
+      for (const [k, v] of Object.entries(raw.rates)) if (typeof v === 'number' && Number.isFinite(v)) rates[k] = v
+    }
+    const rules: Record<string, OfficeAceRateRule[]> = {}
+    if (raw.rules && typeof raw.rules === 'object') {
+      for (const [k, v] of Object.entries(raw.rules)) if (Array.isArray(v)) rules[k] = v
+    }
+    return { rawList, rates, rules, savedAt: typeof raw.savedAt === 'number' ? raw.savedAt : 0 }
+  } catch {
+    return null
+  }
+}
+
+/** 只在清单非空时原子写入快照，绝不把空列表写进缓存顶掉好数据。 */
+export function writeOfficeAceModelSnapshot(snap: OfficeAceModelSnapshot): void {
+  if (!Array.isArray(snap.rawList) || snap.rawList.length === 0) return
+  try {
+    const p = officeAceModelSnapshotPath()
+    const tmp = `${p}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(snap), { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmp, p)
+  } catch {
+    /* 快照写失败不影响当次使用 */
+  }
+}
+
+/** 设置全局默认每账号并发上限（1–128，立即生效；账号单独覆盖仍优先于它）。 */
+export function setOfficeAceDefaultMaxConcurrent(value: number): OfficeAceSettings {
+  return writeOfficeAceSettings({ maxConcurrentPerAccount: Math.floor(value) })
 }
 
 export function setOfficeAceMaxConcurrent(accountId: string, value: number | null): OfficeAceSettings {

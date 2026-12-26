@@ -22,6 +22,8 @@ import type { CodeArtsWebStatus } from '../web-status.ts'
 
 const STATUS_PATH = '/api/codearts/status'
 const QUEUE_PATH = '/api/codearts/queue'
+const OFFICEACE_STATUS_PATH = '/api/officeace/status'
+const OFFICEACE_CONCURRENCY_PATH = '/api/officeace/concurrency'
 /** 与底部积分条一致：状态接口有服务端缓存，轮询再快也只是命中缓存。 */
 const STATUS_INTERVAL_MS = 60_000
 /** 排队位置变得快，又只读本机缓存，5 秒一次足够。 */
@@ -61,6 +63,22 @@ let snapshot: LiveSnapshot = EMPTY
 const listeners = new Set<() => void>()
 let activeProvider = false
 
+/** 果办（OfficeAce）的输入框提示快照：登录状态 + 本地并发排队数。 */
+export interface OfficeAceLiveSnapshot {
+  loaded: boolean
+  status: 'signed-in' | 'signed-out' | 'unknown'
+  waiting: number
+}
+
+const EMPTY_OFFICEACE: OfficeAceLiveSnapshot = {
+  loaded: false,
+  status: 'unknown',
+  waiting: 0,
+}
+
+let officeAceSnapshot: OfficeAceLiveSnapshot = EMPTY_OFFICEACE
+let officeAceActiveProvider = false
+
 export function liveSnapshot(): LiveSnapshot {
   return snapshot
 }
@@ -79,6 +97,42 @@ export function setLiveActiveProvider(active: boolean): void {
 
 export function liveActiveProvider(): boolean {
   return activeProvider
+}
+
+/** 当前会话的 provider 是不是 officeace；由果办积分条在渲染时写入。 */
+export function setOfficeAceLiveActive(active: boolean): void {
+  if (officeAceActiveProvider === active) return
+  officeAceActiveProvider = active
+  // 切到果办时立刻取一次，不等下一轮定时器。
+  if (active) {
+    void loadOfficeAceStatus()
+    void loadOfficeAceConcurrency()
+  }
+}
+
+export function officeAceLiveActive(): boolean {
+  return officeAceActiveProvider
+}
+
+export function officeAceLiveSnapshot(): OfficeAceLiveSnapshot {
+  return officeAceSnapshot
+}
+
+function publishOfficeAce(patch: Partial<OfficeAceLiveSnapshot>): void {
+  const next: OfficeAceLiveSnapshot = { ...officeAceSnapshot, ...patch }
+  if (
+    next.loaded === officeAceSnapshot.loaded
+    && next.status === officeAceSnapshot.status
+    && next.waiting === officeAceSnapshot.waiting
+  ) return
+  officeAceSnapshot = next
+  for (const listener of [...listeners]) {
+    try {
+      listener()
+    } catch (error: unknown) {
+      console.error('[dsh-codearts] live-store listener failed:', error)
+    }
+  }
 }
 
 function publish(patch: Partial<LiveSnapshot>): void {
@@ -163,6 +217,34 @@ async function loadQueue(): Promise<void> {
   }
 }
 
+async function loadOfficeAceStatus(): Promise<void> {
+  try {
+    const res = await fetch(OFFICEACE_STATUS_PATH)
+    if (!res.ok) return
+    const data = await res.json() as { status?: string }
+    publishOfficeAce({
+      loaded: true,
+      status: data.status === 'signed-in' ? 'signed-in' : 'signed-out',
+    })
+  } catch {
+    // 同码道：一次失败保留上一份快照，不清空界面。
+  }
+}
+
+async function loadOfficeAceConcurrency(): Promise<void> {
+  try {
+    const res = await fetch(OFFICEACE_CONCURRENCY_PATH)
+    if (!res.ok) return
+    const data = await res.json() as { waiting?: unknown }
+    const waiting = typeof data.waiting === 'number' && Number.isFinite(data.waiting)
+      ? Math.max(0, Math.floor(data.waiting))
+      : 0
+    publishOfficeAce({ waiting })
+  } catch {
+    // 并发信息是提示性的，一次失败保留上一次快照。
+  }
+}
+
 /**
  * 启动共享轮询。返回停止函数，由客户端插件放进 `ctx.effect`。
  */
@@ -176,13 +258,27 @@ export function startLive(): () => void {
     if (stopped) return
     void loadQueue()
   }
+  const tickOfficeAceStatus = (): void => {
+    if (stopped || !officeAceActiveProvider) return
+    void loadOfficeAceStatus()
+  }
+  const tickOfficeAceConcurrency = (): void => {
+    if (stopped || !officeAceActiveProvider) return
+    void loadOfficeAceConcurrency()
+  }
   tickStatus()
   tickQueue()
+  tickOfficeAceStatus()
+  tickOfficeAceConcurrency()
   const statusTimer = window.setInterval(tickStatus, STATUS_INTERVAL_MS)
   const queueTimer = window.setInterval(tickQueue, QUEUE_INTERVAL_MS)
+  const officeAceStatusTimer = window.setInterval(tickOfficeAceStatus, STATUS_INTERVAL_MS)
+  const officeAceConcurrencyTimer = window.setInterval(tickOfficeAceConcurrency, QUEUE_INTERVAL_MS)
   return () => {
     stopped = true
     window.clearInterval(statusTimer)
     window.clearInterval(queueTimer)
+    window.clearInterval(officeAceStatusTimer)
+    window.clearInterval(officeAceConcurrencyTimer)
   }
 }

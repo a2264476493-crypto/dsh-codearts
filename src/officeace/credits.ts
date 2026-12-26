@@ -14,16 +14,45 @@ import { localDateKey } from '../usage.ts'
 import { ensureFresh } from './login.ts'
 import type { OfficeAceAccount } from './protocol.ts'
 import { officeAceAccountId, recordOfficeAceClaim, writeOfficeAceAccount } from './store.ts'
-import { claimBonus, subscriptionOf, type ControlResult } from './upstream.ts'
+import { claimBonus, subscriptionOf, subscriptionUsageOf, type ControlResult } from './upstream.ts'
 
 /** 果办官方入口（卡片「额度明细 / 官网」链接）。 */
 export const OFFICEACE_PORTAL_URL = 'https://agentarts.huaweicloud.com/'
+
+export interface OfficeAceUsageBucket {
+  /** 时段起点（上游 created_at 毫秒时间戳）。 */
+  at: number
+  /** 该时段消耗的积分（consumed_amount）。 */
+  credits: number
+  /** 该时段消耗的总 token（total_token）。 */
+  tokens: number
+}
+
+export interface OfficeAceUsageDay {
+  /** 本地日期 YYYY-MM-DD。 */
+  date: string
+  credits: number
+  tokens: number
+}
+
+/** 官方 `/v1/subscription/usage` 流水摘要。上游只给最近约 10 个小时桶，不做跨天补齐。 */
+export interface OfficeAceUsageLedger {
+  fetchedAt: number
+  todayCredits: number
+  todayTokens: number
+  /** 按本地日期倒序（最近的在最前）。 */
+  days: OfficeAceUsageDay[]
+  /** 原始小时桶，按时间升序。 */
+  buckets: OfficeAceUsageBucket[]
+}
 
 export interface OfficeAceCreditSnapshot extends CodeArtsCreditSnapshot {
   /** 有余额的赠送积分里，最早到期的时间戳（ms）。 */
   expiringAt?: number
   /** 套餐本身的到期时间戳（ms）。 */
   planExpireAt?: number
+  /** 官方积分消费流水摘要（拉取失败时省略，不影响余额本身）。 */
+  usageLedger?: OfficeAceUsageLedger
 }
 
 function num(value: unknown): number {
@@ -142,6 +171,43 @@ export function parseOfficeAceSubscription(sub: Record<string, unknown>, now = D
   }
 }
 
+/**
+ * 把 `/v1/subscription/usage` 原始响应归纳成按天/按小时桶的积分流水。
+ * 纯函数：`items` 缺失（比如接口报错）返回 undefined，避免把「没拿到」误报成「今日 0 消耗」。
+ */
+export function parseOfficeAceUsageLedger(raw: unknown, now = Date.now()): OfficeAceUsageLedger | undefined {
+  if (raw === null || typeof raw !== 'object') return undefined
+  const doc = raw as Record<string, unknown>
+  if (!Array.isArray(doc.items)) return undefined
+  const buckets: OfficeAceUsageBucket[] = []
+  const dayMap = new Map<string, { credits: number; tokens: number }>()
+  for (const entry of doc.items as Record<string, unknown>[]) {
+    if (entry === null || typeof entry !== 'object') continue
+    const at = ts(entry.created_at)
+    if (at === undefined) continue
+    const credits = Math.max(0, num(entry.consumed_amount))
+    const tokens = Math.max(0, num(entry.total_token))
+    buckets.push({ at, credits, tokens })
+    const key = localDay(at)
+    const day = dayMap.get(key) ?? { credits: 0, tokens: 0 }
+    day.credits += credits
+    day.tokens += tokens
+    dayMap.set(key, day)
+  }
+  buckets.sort((a, b) => a.at - b.at)
+  const days = [...dayMap.entries()]
+    .map(([date, value]) => ({ date, ...value }))
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
+  const today = dayMap.get(localDay(now)) ?? { credits: 0, tokens: 0 }
+  return {
+    fetchedAt: now,
+    todayCredits: today.credits,
+    todayTokens: today.tokens,
+    days,
+    buckets,
+  }
+}
+
 export interface OfficeAceCreditStateOk {
   phase: 'ok'
   value: OfficeAceCreditSnapshot
@@ -170,12 +236,18 @@ export async function loadOfficeAceCredits(account: OfficeAceAccount): Promise<O
   if (fresh.expires !== undefined && Date.now() >= fresh.expires) {
     throw new Error('登录凭证已过期且自动刷新失败，请点击「重新登录」')
   }
-  const body = (await subscriptionOf(fresh)) as Record<string, unknown> | null
+  // 余额与官方消费流水并行拉；流水接口失败不影响余额展示（只是本轮不显示消耗明细）。
+  const [body, usageRaw] = await Promise.all([
+    subscriptionOf(fresh),
+    subscriptionUsageOf(fresh).catch(() => null),
+  ])
   if (body === null || typeof body !== 'object' || !Array.isArray(body.skus)) {
     const errMsg = body?.error_msg ?? body?.message ?? body?.error_code
     throw new Error(typeof errMsg === 'string' && errMsg !== '' ? errMsg : 'OfficeAce 积分接口未返回订阅数据')
   }
-  return parseOfficeAceSubscription(body)
+  const snapshot = parseOfficeAceSubscription(body)
+  const ledger = parseOfficeAceUsageLedger(usageRaw)
+  return ledger === undefined ? snapshot : { ...snapshot, usageLedger: ledger }
 }
 
 /** 按账号分槽的 TTL + 单飞缓存（多账号各拉各的余额，互不覆盖，也不会重复并发请求）。 */

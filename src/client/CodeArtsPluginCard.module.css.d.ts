@@ -31,6 +31,8 @@ declare const styles: {
   readonly "card": string
   readonly "caret": string
   readonly "check": string
+  readonly "choiceActions": string
+  readonly "choiceInfo": string
   readonly "choiceRow": string
   readonly "choiceRowOpen": string
   readonly "choiceTail": string
@@ -38,9 +40,13 @@ declare const styles: {
   readonly "claimAllRow": string
   readonly "codearts": string
   readonly "concurrencyButton": string
+  readonly "concurrencyCoolingTag": string
+  readonly "concurrencyMeter": string
+  readonly "concurrencyMeterFull": string
   readonly "concurrencyStepper": string
   readonly "concurrencyTip": string
   readonly "concurrencyValue": string
+  readonly "concurrencyValueInput": string
   readonly "count": string
   readonly "creditHint": string
   readonly "danger": string
@@ -55,6 +61,8 @@ declare const styles: {
   readonly "error": string
   readonly "expireBadge": string
   readonly "expiringNumber": string
+  readonly "extraChoiceRow": string
+  readonly "extraRatioInput": string
   readonly "field": string
   readonly "fieldLabel": string
   readonly "groupHead": string
@@ -83,6 +91,7 @@ declare const styles: {
   readonly "manualForm": string
   readonly "manualSummary": string
   readonly "meta": string
+  readonly "metaIcon": string
   readonly "miniBar": string
   readonly "miniFill": string
   readonly "modelChart": string

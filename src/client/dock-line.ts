@@ -41,6 +41,9 @@ export interface DockLine {
 /** 段分隔符 —— 与邻居插件一致，改这里等于改整行的样子。 */
 export const DOCK_SEGMENT_SEPARATOR = ' · '
 
+/** 果办积分低余额提醒阈值（剩余大于 0 且小于该值时，底栏与账号卡显示余额偏低提醒）。 */
+export const OFFICEACE_LOW_BALANCE_THRESHOLD = 10
+
 export function buildDockLine(
   parts: DockLineParts,
   t: (key: string, params?: Record<string, unknown>) => string,

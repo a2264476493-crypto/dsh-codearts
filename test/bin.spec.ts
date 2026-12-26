@@ -183,7 +183,7 @@ describe('argument handling', () => {
   it('rejects an unknown action', async () => {
     const res = await cli(home, ['frobnicate'])
     expect(res.code).toBe(2)
-    expect(res.stderr).toContain('expected doctor, identity, logout, models, status, or usage')
+    expect(res.stderr).toContain('expected doctor, identity, logout, models, officeace, status, or usage')
   })
 
   it('rejects an unknown flag', async () => {
@@ -234,6 +234,44 @@ describe('usage', () => {
     expect(doc.allTime.requests).toBe(0)
     expect(doc.days).toBe(0)
     expect(doc.schemaVersion).toBe(6)
+  })
+})
+
+describe('officeace diagnostics', () => {
+  it('reports no OfficeAce account on a fresh home and accepts the doctor alias', async () => {
+    const res = await cli(home, ['officeace', 'doctor'])
+    expect(res.code).toBe(1)
+    expect(res.stdout).toContain('dsh-codearts officeace')
+    expect(res.stdout).toContain('accounts: 0')
+    expect(res.stdout).toContain('No OfficeAce account stored yet')
+  })
+
+  it('prints account expiry metadata and settings without leaking token material', async () => {
+    const refreshSentinel = 'FAKE-OFFICEACE-REFRESH-SENTINEL'
+    const accessSentinel = 'FAKE-OFFICEACE-ACCESS-SENTINEL'
+    const now = Date.now()
+    await writeFile(join(home, '.officeace-accounts.json'), JSON.stringify({
+      active: 'ace-1',
+      accounts: [{
+        uid: 'ace-1',
+        userName: 'tester',
+        label: '主号',
+        access: accessSentinel,
+        secret: 'secret-sentinel',
+        refresh: refreshSentinel,
+        expires: now + 60_000,
+        refreshExpiresAt: now + 86_400_000,
+        storedAt: now - 1_000,
+        enabled: true,
+      }],
+    }), 'utf8')
+    const res = await cli(home, ['officeace', '--json'])
+    expect(res.stdout).toContain('"loginExpired": false')
+    expect(res.stdout).toContain('"stsExpired": false')
+    expect(res.stdout).toContain('"refreshExpiresAt"')
+    expect(res.stdout + res.stderr).not.toContain(refreshSentinel)
+    expect(res.stdout + res.stderr).not.toContain(accessSentinel)
+    expect(res.stdout + res.stderr).not.toContain('secret-sentinel')
   })
 })
 

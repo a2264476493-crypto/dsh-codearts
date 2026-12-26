@@ -5,8 +5,9 @@
  * 路由：`GET /v1/models`（拉上游实时模型并回灌 catalog）、`POST /v1/chat/completions`。
  * 多账号与并发：按「当前 active 优先、其余启用账号随后」顺序，在**每账号并发上限**内
  * 分配本地槽位；槽位占用贯穿整个响应流（含 SSE），释放即唤醒本地排队请求；全号满槽时
- * 在本地排队等待（默认最多 90s）而非无节制打上游。401/402/403/429 换下一个有槽位的账号；
- * 上游明确报并发超限时，该账号进入 20s 本地避让冷却。
+ * 在本地排队等待（默认最多 90s）而非无节制打上游。401/402/403/429/5xx 换下一个有槽位的账号；
+ * 上游明确报并发超限时该账号进入 20s 本地避让冷却；分钟级速率 429 按 `retry-after`（缺省 60s）冷却该账号；
+ * 秒级速率 429 在同一槽位内原地退避重试，不透传瞬时抖动。
  * 用量记账：复用码道 `CodeArtsUsageTracker`（请求数、token、小时、首字延迟、失败数），独立账本。
  *
  * @module dsh-codearts/officeace/shim
@@ -29,7 +30,26 @@ import {
   DEFAULT_OFFICEACE_MAX_CONCURRENT,
   OfficeAceConcurrencyLimiter,
   isOfficeAceConcurrencyError,
+  officeAceRateLimitKind,
 } from './concurrency.ts'
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms)
+    ;(t as { unref?: () => void }).unref?.()
+  })
+}
+
+/** 从上游 `retry-after` 响应头解析冷却毫秒数（秒数或 HTTP 日期）；无效时用兜底值，夹在 1s–上限之间。 */
+function retryAfterCooldownMs(headers: Headers, fallbackMs: number, maxMs = 120_000): number {
+  const raw = headers.get('retry-after')
+  if (raw === null || raw.trim() === '') return fallbackMs
+  const text = raw.trim()
+  const sec = Number(text)
+  const parsed = Number.isFinite(sec) ? sec * 1000 : Date.parse(text) - Date.now()
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallbackMs
+  return Math.min(maxMs, Math.max(1000, Math.floor(parsed)))
+}
 
 export interface OfficeAceShim {
   ready: Promise<void>
@@ -137,6 +157,7 @@ export function createOfficeAceShim(options: OfficeAceShimOptions): OfficeAceShi
         const startedAt = Date.now()
         let lastStatus = 502
         let lastBody = JSON.stringify({ error: { code: 'all_accounts_failed', message: 'no OfficeAce account available' } })
+        let lastRetryAfter: string | undefined
         const tried = new Set<string>()
         let clientClosed = false
         res.on('close', () => {
@@ -163,20 +184,52 @@ export function createOfficeAceShim(options: OfficeAceShimOptions): OfficeAceShi
           const acctId = officeAceAccountId(rawAcct)
           try {
             const acct = await ensureFresh(rawAcct, (next) => writeOfficeAceAccount(next, { activate: false }))
-            const upstream = await chatFetch(acct, body)
+            // RPS 秒级速率限流（实测 ModelArts.81101 "per second"）：在同一本地槽位内原地退避重试最多 4 次，
+            // 不把并发压力放大，也不把可自愈的瞬时 429 直接甩给用户。分钟级窗口则不长睡原地，交给换号/如实返回。
+            let upstream: Response | undefined
+            for (let rpsAttempt = 0; ; rpsAttempt++) {
+              upstream = await chatFetch(acct, body)
+              if (upstream.ok || rpsAttempt >= 4) break
+              const peekText = await upstream.text().catch(() => '')
+              if (officeAceRateLimitKind(upstream.status, peekText) !== 'rps') {
+                // 非 rps 错误：把已读文本挂回上游结果供下方非 ok 分支记录，不丢失错误码。
+                upstream = new Response(peekText, { status: upstream.status, headers: upstream.headers })
+                break
+              }
+              const retryAfterSec = Number(upstream.headers.get('retry-after'))
+              const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 10
+                ? retryAfterSec * 1000
+                : 1100 + Math.floor(Math.random() * 300)
+              if (clientClosed) return
+              await sleepMs(waitMs)
+              if (clientClosed) return
+            }
+            if (!upstream) throw new Error('unreachable chatFetch state')
             if (!upstream.ok) {
               lastStatus = upstream.status
               lastBody = (await upstream.text().catch(() => '')) || JSON.stringify({ error: { code: 'upstream', message: `HTTP ${upstream.status}` } })
-              if (isOfficeAceConcurrencyError(upstream.status, lastBody)) {
-                limiter.noteUpstreamCap(acctId)
+              const retryAfterHeader = upstream.headers.get('retry-after')
+              lastRetryAfter = retryAfterHeader !== null && retryAfterHeader.trim() !== '' ? retryAfterHeader.trim() : undefined
+              const concurrencyError = isOfficeAceConcurrencyError(upstream.status, lastBody)
+              if (concurrencyError) {
+                limiter.noteUpstreamCap(acctId, undefined, 'concurrency')
+              } else if (upstream.status === 429) {
+                // 分钟级速率窗口（或未说明窗口的 429）登记账号冷却：后续请求本地排队/换号，不再反复撞同一个限流口。
+                const kind = officeAceRateLimitKind(upstream.status, lastBody)
+                const cooldownMs = kind === 'rpm' ? retryAfterCooldownMs(upstream.headers, 60_000) : kind === 'rps' ? 2_000 : 20_000
+                limiter.noteUpstreamCap(acctId, cooldownMs, kind === 'rpm' ? 'rpm' : kind === 'rps' ? 'rps' : 'rate')
               }
               const moreUntried = candidates.some((c) => !tried.has(officeAceAccountId(c)))
-              if ((upstream.status === 402 || upstream.status === 429 || upstream.status === 401 || upstream.status === 403
-                || isOfficeAceConcurrencyError(upstream.status, lastBody)) && moreUntried) {
+              const retryableStatus = upstream.status === 402 || upstream.status === 429 || upstream.status === 401 || upstream.status === 403 || upstream.status >= 500
+              if ((retryableStatus || concurrencyError) && moreUntried) {
                 continue
               }
               tracker.noteFailure(`http_${upstream.status}`, acctId)
-              res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+              res.writeHead(upstream.status, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+                ...(lastRetryAfter === undefined ? {} : { 'Retry-After': lastRetryAfter }),
+              })
               res.end(lastBody)
               return
             }
@@ -258,7 +311,11 @@ export function createOfficeAceShim(options: OfficeAceShimOptions): OfficeAceShi
         }
         if (clientClosed) return
         tracker.noteFailure(`http_${lastStatus}`, acctIdOfLast(candidates))
-        res.writeHead(lastStatus, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.writeHead(lastStatus, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...(lastRetryAfter === undefined ? {} : { 'Retry-After': lastRetryAfter }),
+        })
         res.end(lastBody)
         return
       }

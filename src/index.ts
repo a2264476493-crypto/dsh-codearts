@@ -1319,6 +1319,9 @@ export async function apply(ctx: Context, rawConfig: Config): Promise<void> {
               refreshModels: oaHandle.refreshModels,
               refreshLocal: oaHandle.refreshLocal,
               activeConcurrency: () => oaHandle.concurrencyLimiter.snapshotActive(),
+              waitingConcurrency: () => oaHandle.concurrencyLimiter.waitingCount(),
+              coolingConcurrency: () => oaHandle.concurrencyLimiter.coolingIds(),
+              coolingConcurrencyDetails: () => oaHandle.concurrencyLimiter.coolingDetails(),
               rates: oaHandle.rates,
               enabledModels: () => readOfficeAceEnabledModels(),
               setEnabledModels: (ids: string[]) => {

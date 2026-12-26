@@ -729,7 +729,9 @@
 
 .modelChoices .choiceRow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(90px, auto) auto;
+  /* 列宽固定：名称 | 规格按钮 | 标签/倍率信息 | 测试按钮；
+     避免不同行的规格文案或有无「测试」按钮把右侧各列挤得参差不齐。 */
+  grid-template-columns: minmax(0, 1fr) 168px minmax(0, 1fr) 68px;
   align-items: center;
   gap: 0 10px;
   margin: 0;
@@ -760,6 +762,61 @@
 .modelChoices .choiceRow .windowButton {
   grid-column: 2;
   grid-row: 1;
+  justify-self: end;
+}
+
+.modelChoices .choiceRow .choiceInfo {
+  grid-column: 3;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.modelChoices .choiceRow .choiceActions {
+  grid-column: 4;
+  grid-row: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* 网关额外型号行沿用主模型行的四列网格（名称 | 规格按钮 | 标签/倍率 | 测试按钮）。
+   额外行带自定义倍率输入，规格按钮用紧凑数字文案（样式/弹层完全一致），给名称和标签留足宽度。 */
+.modelChoices .choiceRow.extraChoiceRow {
+  grid-template-columns: minmax(0, 1fr) 92px minmax(0, 1fr) 68px;
+}
+
+.modelChoices .choiceRow.extraChoiceRow .windowButton {
+  width: 92px;
+  justify-content: center;
+}
+
+.modelChoices .choiceRow.extraChoiceRow .choiceInfo {
+  gap: 4px;
+}
+
+.modelChoices .choiceRow.extraChoiceRow .choiceInfo > span {
+  flex: none;
+}
+
+.modelChoices .choiceRow.extraChoiceRow .choiceInfo > .metaIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.modelChoices .choiceRow .extraRatioInput {
+  width: 36px;
+  flex: none;
 }
 
 .modelChoices .choiceRow .choiceTail {
@@ -1468,6 +1525,38 @@
   cursor: help;
 }
 
+
+.concurrencyMeter {
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary);
+  white-space: nowrap;
+}
+
+.concurrencyMeterFull {
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-label-primary));
+  white-space: nowrap;
+}
+
+.concurrencyCoolingTag {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border: 0.5px solid var(--dsw-alias-state-warn-label, var(--dsw-alias-border-l3));
+  border-radius: var(--dsw-radius-sm);
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-label-primary));
+  white-space: nowrap;
+  cursor: help;
+}
+
 .concurrencyStepper {
   display: inline-flex;
   align-items: center;
@@ -1505,6 +1594,40 @@
   text-align: center;
   font-variant-numeric: tabular-nums;
   color: var(--dsw-alias-label-primary);
+}
+
+.concurrencyValueInput {
+  width: 32px;
+  height: 20px;
+  padding: 0;
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-primary);
+  background: transparent;
+  border: none;
+  outline: none;
+  cursor: text;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.concurrencyValueInput::-webkit-outer-spin-button,
+.concurrencyValueInput::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.concurrencyValueInput:hover:not(:disabled),
+.concurrencyValueInput:focus {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.concurrencyValueInput:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* 体检列表：一行一条，状态点 + 名称 + 说明。 */
@@ -1573,16 +1696,40 @@
 
 @container codearts (max-width: 560px) {
   .modelChoices .choiceRow {
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto 68px;
+  }
+
+  .modelChoices .choiceRow .windowButton {
+    grid-column: 2;
+  }
+
+  .modelChoices .choiceRow .choiceInfo {
+    display: none;
+  }
+
+  .modelChoices .choiceRow .choiceActions {
+    grid-column: 3;
+  }
+
+  .modelChoices .choiceRow.extraChoiceRow {
+    grid-template-columns: minmax(0, 1fr) 92px 138px 68px;
+    column-gap: 8px;
+  }
+
+  .modelChoices .choiceRow.extraChoiceRow .choiceInfo {
+    display: inline-flex;
+    grid-column: 3;
+    grid-row: 1;
+  }
+
+  .modelChoices .choiceRow.extraChoiceRow .choiceActions {
+    grid-column: 4;
+    grid-row: 1;
   }
 
   .modelChoices .choiceRow .choiceTail {
     grid-column: 3;
     grid-row: 1;
-  }
-
-  .modelChoices .choiceRow .choiceTail .modelMeta {
-    display: none;
   }
 
   .modelChoices .choiceRow .windowPopover {

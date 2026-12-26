@@ -472,84 +472,152 @@ export interface ModelChoiceRowProps {
   t: Translate
 }
 
-/** 模型选择行：勾选 + 窗口/输出上限弹层 + 倍率/识图 + 实测按钮，码道与果办逐像素一致。 */
-export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
+export interface ModelSpecFields {
+  id: string
+  contextWindow?: number
+  contextWindowDiscovered?: number
+  contextWindowOverride?: number
+  maxTokens?: number
+  maxTokensDiscovered?: number
+  maxTokensOverride?: number
+}
+
+export interface ModelSpecControlProps {
+  label: string
+  spec: ModelSpecFields
+  writable: boolean
+  windowOpen: boolean
+  windowText: string
+  outputText: string
+  windowSaving: boolean
+  outputSaving: boolean
+  onWindowOpen: () => void
+  onRequestClose: () => void
+  onWindowDraft: (value: string) => void
+  onWindowCommit: (raw: string) => void
+  onOutputDraft: (value: string) => void
+  onOutputCommit: (raw: string) => void
+  t: Translate
+  /** 紧凑规格文案（额外型号密集列表用）：只显示「上下文 · 输出」，弹层与 title 不变。 */
+  compact?: boolean
+}
+
+/**
+ * 模型规格按钮 + 上下文/输出上限弹层（码道主列表与果办额外型号行共用）。
+ * 保持与旧 ModelChoiceRow 内联实现完全相同的 DOM 结构与样式类。
+ */
+export function ModelSpecControl(props: ModelSpecControlProps): React.ReactElement {
   const {
-    choice, checked, writable, savingModels, windowOpen, windowText, outputText,
-    windowSaving, outputSaving, modelBusy, testingId, result,
-    onCheck, onWindowOpen, onRequestClose, onWindowDraft, onWindowCommit,
-    onOutputDraft, onOutputCommit, onTest, t,
+    label, spec, writable, windowOpen, windowText, outputText,
+    windowSaving, outputSaving, onWindowOpen, onRequestClose,
+    onWindowDraft, onWindowCommit, onOutputDraft, onOutputCommit, t, compact = false,
   } = props
   const winNum = positiveNumberOrUndefined(windowText)
   const outNum = positiveNumberOrUndefined(outputText)
-  const label = modelName(choice)
   return (
-    <div className={[styles.choiceRow, windowOpen ? styles.choiceRowOpen : ''].filter(Boolean).join(' ')}>
-      <Checkbox
-        className={`${styles.check} ${styles.modelCheck}`}
-        checked={checked}
-        disabled={!writable || savingModels}
-        onChange={onCheck}
-        label={label}
-      />
-      <span className={styles.windowAnchor} data-window-anchor>
-        <button
-          type="button"
-          className={[
-            styles.windowButton,
-            windowOpen ? styles.windowButtonOpen : '',
-            choice.contextWindowOverride === undefined && choice.maxTokensOverride === undefined ? '' : styles.windowButtonSet,
-          ].filter(Boolean).join(' ')}
-          aria-expanded={windowOpen}
-          aria-label={t('modelWindowLabel', { model: label })}
-          title={t('modelWindowTitle', {
-            model: label,
-            value: formatWindow(choice.contextWindowDiscovered ?? choice.contextWindow),
-          })}
-          onClick={onWindowOpen}
-        >
-          {t('modelSpec', { context: formatWindow(winNum), output: formatWindow(choice.maxTokens) })}
-          <span className={styles.windowCaret} aria-hidden="true">▾</span>
-        </button>
-        <div
-          className={styles.windowPopover}
-          role="group"
-          aria-label={t('modelWindowLabel', { model: label })}
-          aria-hidden={!windowOpen}
-          inert={!windowOpen}
-        >
-          <div className={styles.windowPopoverInner}>
-            <div className={styles.windowPopoverBody}>
+    <span className={styles.windowAnchor} data-window-anchor>
+      <button
+        type="button"
+        className={[
+          styles.windowButton,
+          windowOpen ? styles.windowButtonOpen : '',
+          spec.contextWindowOverride === undefined && spec.maxTokensOverride === undefined ? '' : styles.windowButtonSet,
+        ].filter(Boolean).join(' ')}
+        aria-expanded={windowOpen}
+        aria-label={t('modelWindowLabel', { model: label })}
+        title={t('modelWindowTitle', {
+          model: label,
+          value: formatWindow(spec.contextWindowDiscovered ?? spec.contextWindow),
+        })}
+        onClick={onWindowOpen}
+      >
+        {compact
+          ? `${formatWindow(winNum)} · ${formatWindow(spec.maxTokens)}`
+          : t('modelSpec', { context: formatWindow(winNum), output: formatWindow(spec.maxTokens) })}
+        <span className={styles.windowCaret} aria-hidden="true">▾</span>
+      </button>
+      <div
+        className={styles.windowPopover}
+        role="group"
+        aria-label={t('modelWindowLabel', { model: label })}
+        aria-hidden={!windowOpen}
+        inert={!windowOpen}
+      >
+        <div className={styles.windowPopoverInner}>
+          <div className={styles.windowPopoverBody}>
+            <div className={styles.windowPopoverHead}>
+              <span>{t('modelWindowHeading')}</span>
+              <span className={styles.windowPopoverValue}>{windowText || '—'}</span>
+            </div>
+            <input
+              type="range"
+              className={styles.windowRange}
+              style={{ '--range-fill': `${(windowStopIndex(winNum) / (WINDOW_STOPS.length - 1)) * 100}%` } as React.CSSProperties}
+              min={0}
+              max={WINDOW_STOPS.length - 1}
+              step={1}
+              value={windowStopIndex(winNum)}
+              aria-label={t('modelWindowLabel', { model: label })}
+              disabled={!writable || windowSaving}
+              onChange={e => onWindowDraft(String(WINDOW_STOPS[Number(e.target.value)] ?? ''))}
+              onPointerUp={e => onWindowCommit(String(WINDOW_STOPS[Number(e.currentTarget.value)] ?? ''))}
+              onKeyUp={e => onWindowCommit(String(WINDOW_STOPS[Number(e.currentTarget.value)] ?? ''))}
+            />
+            <div className={styles.windowPopoverRow}>
+              <input
+                type="number"
+                className={spec.contextWindowOverride === undefined ? styles.windowInput : `${styles.windowInput} ${styles.windowInputSet}`}
+                value={windowText}
+                min={1}
+                step={1024}
+                inputMode="numeric"
+                placeholder={t('modelWindowFollow')}
+                aria-label={t('modelWindowLabel', { model: label })}
+                disabled={!writable || windowSaving}
+                onChange={e => onWindowDraft(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    onRequestClose()
+                  }
+                }}
+              />
+              <span className={styles.windowUnit}>tokens</span>
+            </div>
+            <p className={styles.windowHint}>
+              {t('modelWindowHint', { value: formatWindow(spec.contextWindowDiscovered ?? spec.contextWindow) })}
+            </p>
+            <div className={styles.windowSection}>
               <div className={styles.windowPopoverHead}>
-                <span>{t('modelWindowHeading')}</span>
-                <span className={styles.windowPopoverValue}>{windowText || '—'}</span>
+                <span>{t('modelOutputHeading')}</span>
+                <span className={styles.windowPopoverValue}>{outputText || '—'}</span>
               </div>
               <input
                 type="range"
                 className={styles.windowRange}
-                style={{ '--range-fill': `${(windowStopIndex(winNum) / (WINDOW_STOPS.length - 1)) * 100}%` } as React.CSSProperties}
+                style={{ '--range-fill': `${(outputStopIndex(outNum) / (OUTPUT_STOPS.length - 1)) * 100}%` } as React.CSSProperties}
                 min={0}
-                max={WINDOW_STOPS.length - 1}
+                max={OUTPUT_STOPS.length - 1}
                 step={1}
-                value={windowStopIndex(winNum)}
-                aria-label={t('modelWindowLabel', { model: label })}
-                disabled={!writable || windowSaving}
-                onChange={e => onWindowDraft(String(WINDOW_STOPS[Number(e.target.value)] ?? ''))}
-                onPointerUp={e => onWindowCommit(String(WINDOW_STOPS[Number(e.currentTarget.value)] ?? ''))}
-                onKeyUp={e => onWindowCommit(String(WINDOW_STOPS[Number(e.currentTarget.value)] ?? ''))}
+                value={outputStopIndex(outNum)}
+                aria-label={t('modelOutputLabel', { model: label })}
+                disabled={!writable || outputSaving}
+                onChange={e => onOutputDraft(String(OUTPUT_STOPS[Number(e.target.value)] ?? ''))}
+                onPointerUp={e => onOutputCommit(String(OUTPUT_STOPS[Number(e.currentTarget.value)] ?? ''))}
+                onKeyUp={e => onOutputCommit(String(OUTPUT_STOPS[Number(e.currentTarget.value)] ?? ''))}
               />
               <div className={styles.windowPopoverRow}>
                 <input
                   type="number"
-                  className={choice.contextWindowOverride === undefined ? styles.windowInput : `${styles.windowInput} ${styles.windowInputSet}`}
-                  value={windowText}
+                  className={spec.maxTokensOverride === undefined ? styles.windowInput : `${styles.windowInput} ${styles.windowInputSet}`}
+                  value={outputText}
                   min={1}
                   step={1024}
                   inputMode="numeric"
                   placeholder={t('modelWindowFollow')}
-                  aria-label={t('modelWindowLabel', { model: label })}
-                  disabled={!writable || windowSaving}
-                  onChange={e => onWindowDraft(e.target.value)}
+                  aria-label={t('modelOutputLabel', { model: label })}
+                  disabled={!writable || outputSaving}
+                  onChange={e => onOutputDraft(e.target.value)}
                   onKeyDown={e => {
                     if (e.key === 'Enter') {
                       e.preventDefault()
@@ -560,57 +628,52 @@ export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
                 <span className={styles.windowUnit}>tokens</span>
               </div>
               <p className={styles.windowHint}>
-                {t('modelWindowHint', { value: formatWindow(choice.contextWindowDiscovered ?? choice.contextWindow) })}
+                {t('modelOutputHint', { value: formatWindow(spec.maxTokensDiscovered ?? spec.maxTokens) })}
               </p>
-              <div className={styles.windowSection}>
-                <div className={styles.windowPopoverHead}>
-                  <span>{t('modelOutputHeading')}</span>
-                  <span className={styles.windowPopoverValue}>{outputText || '—'}</span>
-                </div>
-                <input
-                  type="range"
-                  className={styles.windowRange}
-                  style={{ '--range-fill': `${(outputStopIndex(outNum) / (OUTPUT_STOPS.length - 1)) * 100}%` } as React.CSSProperties}
-                  min={0}
-                  max={OUTPUT_STOPS.length - 1}
-                  step={1}
-                  value={outputStopIndex(outNum)}
-                  aria-label={t('modelOutputLabel', { model: label })}
-                  disabled={!writable || outputSaving}
-                  onChange={e => onOutputDraft(String(OUTPUT_STOPS[Number(e.target.value)] ?? ''))}
-                  onPointerUp={e => onOutputCommit(String(OUTPUT_STOPS[Number(e.currentTarget.value)] ?? ''))}
-                  onKeyUp={e => onOutputCommit(String(OUTPUT_STOPS[Number(e.currentTarget.value)] ?? ''))}
-                />
-                <div className={styles.windowPopoverRow}>
-                  <input
-                    type="number"
-                    className={choice.maxTokensOverride === undefined ? styles.windowInput : `${styles.windowInput} ${styles.windowInputSet}`}
-                    value={outputText}
-                    min={1}
-                    step={1024}
-                    inputMode="numeric"
-                    placeholder={t('modelWindowFollow')}
-                    aria-label={t('modelOutputLabel', { model: label })}
-                    disabled={!writable || outputSaving}
-                    onChange={e => onOutputDraft(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        onRequestClose()
-                      }
-                    }}
-                  />
-                  <span className={styles.windowUnit}>tokens</span>
-                </div>
-                <p className={styles.windowHint}>
-                  {t('modelOutputHint', { value: formatWindow(choice.maxTokensDiscovered ?? choice.maxTokens) })}
-                </p>
-              </div>
             </div>
           </div>
         </div>
-      </span>
-      <span className={styles.choiceTail}>
+      </div>
+    </span>
+  )
+}
+
+/** 模型选择行：勾选 + 窗口/输出上限弹层 + 倍率/识图 + 实测按钮，码道与果办逐像素一致。 */
+export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
+  const {
+    choice, checked, writable, savingModels, windowOpen, windowText, outputText,
+    windowSaving, outputSaving, modelBusy, testingId, result,
+    onCheck, onWindowOpen, onRequestClose, onWindowDraft, onWindowCommit,
+    onOutputDraft, onOutputCommit, onTest, t,
+  } = props
+  const label = modelName(choice)
+  return (
+    <div className={[styles.choiceRow, windowOpen ? styles.choiceRowOpen : ''].filter(Boolean).join(' ')}>
+      <Checkbox
+        className={`${styles.check} ${styles.modelCheck}`}
+        checked={checked}
+        disabled={!writable || savingModels}
+        onChange={onCheck}
+        label={label}
+      />
+      <ModelSpecControl
+        label={label}
+        spec={choice}
+        writable={writable}
+        windowOpen={windowOpen}
+        windowText={windowText}
+        outputText={outputText}
+        windowSaving={windowSaving}
+        outputSaving={outputSaving}
+        onWindowOpen={onWindowOpen}
+        onRequestClose={onRequestClose}
+        onWindowDraft={onWindowDraft}
+        onWindowCommit={onWindowCommit}
+        onOutputDraft={onOutputDraft}
+        onOutputCommit={onOutputCommit}
+        t={t}
+      />
+      <span className={styles.choiceInfo}>
         {modelBusy === true && <Tag tone="warning">{t('modelBusyNow')}</Tag>}
         {choice.benefit === true && (
           <Tag tone={choice.blocked === true ? 'warning' : 'success'}>
@@ -620,6 +683,11 @@ export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
         {choice.error !== undefined && (
           <span title={choice.error} style={{ cursor: 'help' }}>
             <Tag tone="warning">{t('modelError')}</Tag>
+          </span>
+        )}
+        {result !== undefined && (
+          <span title={result.ms === undefined ? result.message : `${result.message}（${result.ms} ms）`}>
+            <Tag tone={result.ok ? 'success' : 'warning'}>{result.ok ? t('testOk') : t('testFailed')}</Tag>
           </span>
         )}
         {(choice.ratio !== undefined || choice.supportsImages === true || choice.invokeCount !== undefined || choice.nightDiscount === true) && (
@@ -635,15 +703,12 @@ export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
             ].filter(Boolean).join(' · ')}
           </span>
         )}
+      </span>
+      <span className={styles.choiceActions}>
         {checked && (
           <Button variant="outline" size="sm" disabled={testingId !== null} onClick={onTest}>
             {testingId === choice.id ? t('testingModel') : t('testModel')}
           </Button>
-        )}
-        {result !== undefined && (
-          <span title={result.ms === undefined ? result.message : `${result.message}（${result.ms} ms）`}>
-            <Tag tone={result.ok ? 'success' : 'warning'}>{result.ok ? t('testOk') : t('testFailed')}</Tag>
-          </span>
         )}
       </span>
     </div>

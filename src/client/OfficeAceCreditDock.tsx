@@ -10,6 +10,7 @@
 
 import { CodeArtsCreditDock } from './CodeArtsCreditDock.tsx'
 import type { CodeArtsCreditDockProps } from './CodeArtsCreditDock.tsx'
+import { setOfficeAceLiveActive } from './live-store.ts'
 
 export const OFFICEACE_DOCK_REFRESH_EVENT = 'dsh-codearts:officeace-dock-refresh'
 
@@ -28,6 +29,8 @@ export function OfficeAceCreditDock(props: OfficeAceCreditDockProps) {
       providerLabel="OfficeAce"
       statusPath="/api/officeace/status"
       queuePath={null}
+      concurrencyPath="/api/officeace/concurrency"
+      onProviderActiveChange={setOfficeAceLiveActive}
       isolatedDock
       dockRefreshEvent={OFFICEACE_DOCK_REFRESH_EVENT}
       panelTitleKey="oaCreditsDockPanelTitle"

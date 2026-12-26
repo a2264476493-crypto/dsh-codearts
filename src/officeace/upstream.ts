@@ -103,6 +103,11 @@ export async function subscriptionOf(a: OfficeAceAccount, signal?: AbortSignal):
   return (await controlCall(a, 'GET', '/v1/subscription', undefined, signal)).json
 }
 
+/** 官方积分消费流水（`/v1/subscription/usage`，返回 `{ items: [{ created_at, consumed_amount, total_token }] }`，最近约 10 个小时桶）。 */
+export async function subscriptionUsageOf(a: OfficeAceAccount, signal?: AbortSignal): Promise<any> {
+  return (await controlCall(a, 'GET', '/v1/subscription/usage', undefined, signal)).json
+}
+
 /** 模型倍率：`model_name -> cost_coefficient`（如 0.18）。 */
 export interface OfficeAceTokenRateTable {
   /** `model_name -> cost_coefficient` 顶层基准倍率。 */

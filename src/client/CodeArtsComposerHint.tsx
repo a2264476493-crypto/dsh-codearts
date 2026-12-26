@@ -4,9 +4,9 @@
  * 宿主只在编辑器为空、且没有可显示的草稿时画这行字。链槽位的选举由 `select`
  * 决定：没话说就返回 null，宿主回落到自己的默认提示；有话说才接管。
  *
- * 这里只说两种 codearts 特有的状态，避免抢宿主的默认文案：
- * - 未登录 / 登录过期：用户下一次发送必然失败，先在输入框里告诉他；
- * - 上游排队：请求已经发出、正在等开流，提示「排队第 N 位」比一直空转好。
+ * 这里只说两种 provider 特有的状态，避免抢宿主的默认文案：
+ * - 未登录 / 登录过期（码道）或未登录（果办）：用户下一次发送必然失败，先在输入框里告诉他；
+ * - 上游排队（码道）或本地并发槽位全满排队（果办）：请求已经发出、正在等待，提示比一直空转好。
  *
  * `select` 是普通函数（不是 hook），读共享 store 的快照；provider 切换与状态
  * 变化都会让宿主重新渲染输入框，届时重新选举。
@@ -15,12 +15,22 @@
  */
 
 import type { ReactElement } from 'react'
-import { liveActiveProvider, liveSnapshot } from './live-store.ts'
+import {
+  liveActiveProvider,
+  liveSnapshot,
+  officeAceLiveActive,
+  officeAceLiveSnapshot,
+} from './live-store.ts'
 
 const HINT_KEYS = {
   signedOut: 'placeholderSignedOut',
   expired: 'placeholderExpired',
   queued: 'placeholderQueued',
+} as const
+
+const OFFICEACE_HINT_KEYS = {
+  signedOut: 'oaPlaceholderSignedOut',
+  queued: 'oaPlaceholderQueued',
 } as const
 
 /**
@@ -30,12 +40,21 @@ const HINT_KEYS = {
 export function pickComposerHint(
   t: (key: string, params?: Record<string, string | number>) => string,
 ): string | null {
-  if (!liveActiveProvider()) return null
-  const snap = liveSnapshot()
-  if (!snap.loaded) return null
-  if (snap.status === 'signed-out') return t(HINT_KEYS.signedOut)
-  if (snap.status === 'expired') return t(HINT_KEYS.expired)
-  if (snap.queue !== null) return t(HINT_KEYS.queued, { position: snap.queue.position })
+  if (liveActiveProvider()) {
+    const snap = liveSnapshot()
+    if (!snap.loaded) return null
+    if (snap.status === 'signed-out') return t(HINT_KEYS.signedOut)
+    if (snap.status === 'expired') return t(HINT_KEYS.expired)
+    if (snap.queue !== null) return t(HINT_KEYS.queued, { position: snap.queue.position })
+    return null
+  }
+  if (officeAceLiveActive()) {
+    const snap = officeAceLiveSnapshot()
+    if (!snap.loaded) return null
+    if (snap.status === 'signed-out') return t(OFFICEACE_HINT_KEYS.signedOut)
+    if (snap.waiting > 0) return t(OFFICEACE_HINT_KEYS.queued, { count: snap.waiting })
+    return null
+  }
   return null
 }
 
