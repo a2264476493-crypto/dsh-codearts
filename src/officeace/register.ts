@@ -16,6 +16,7 @@ import { getOfficeAceCreditCache, claimOfficeAceAccount, type OfficeAceCreditCac
 import { OFFICEACE_DISPLAY_NAME, OFFICEACE_PROVIDER, type OfficeAceAccount } from './protocol.ts'
 import { hasOfficeAceNightDiscount, officeAceEffectiveRate, type OfficeAceRateRule } from './rates.ts'
 import { createOfficeAceShim, type OfficeAceShim } from './shim.ts'
+import { DEFAULT_OFFICEACE_MAX_CONCURRENT, OfficeAceConcurrencyLimiter } from './concurrency.ts'
 import {
   readOfficeAceAccount,
   readOfficeAceAccounts,
@@ -69,6 +70,7 @@ export interface RegisterOfficeAceOptions {
 export interface OfficeAceHandle {
   catalog: CodeArtsCatalog
   shim: OfficeAceShim
+  concurrencyLimiter: OfficeAceConcurrencyLimiter
   refreshModels: () => Promise<void>
   /** 用当前缓存的上游模型与倍率 + 本地覆盖（窗口/输出上限/倍率开关）立即重建目录，不发网络请求。 */
   refreshLocal: () => void
@@ -257,7 +259,12 @@ export async function registerOfficeAce(
     lastRules = freshRules
     applyCatalog()
   }
+  const concurrencyLimiter = new OfficeAceConcurrencyLimiter({
+    getDefaultCap: () => readOfficeAceSettings().maxConcurrentPerAccount ?? DEFAULT_OFFICEACE_MAX_CONCURRENT,
+    getOverrides: () => readOfficeAceSettings().maxConcurrentOverrides ?? {},
+  })
   const shim = createOfficeAceShim({
+    limiter: concurrencyLimiter,
     getAccount: accountProvider,
     onModels: (list: GatewayModel[]) => {
       if (Object.keys(lastRates).length > 0) applyRawModels(list, lastRates)
@@ -421,6 +428,7 @@ export async function registerOfficeAce(
   return {
     catalog,
     shim,
+    concurrencyLimiter,
     refreshModels,
     refreshLocal: applyCatalog,
     mainCatalog: () =>

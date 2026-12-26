@@ -42,12 +42,14 @@ import {
   setOfficeAceAccountEnabled,
   setOfficeAceContextWindowOverride,
   setOfficeAceMaxTokensOverride,
+  setOfficeAceMaxConcurrent,
   updateOfficeAceAccountMeta,
   writeOfficeAceAccount,
   writeOfficeAceEnabledModels,
   writeOfficeAceExtraSelection,
   writeOfficeAceSettings,
 } from './store.ts'
+import { MAX_OFFICEACE_CONCURRENT_CAP } from './concurrency.ts'
 import { chatFetch } from './upstream.ts'
 import { probeOfficeAceVisionOnce } from './vision-probe.ts'
 import { officeAceUsageSnapshot, officeAceUsageTracker } from './usage.ts'
@@ -68,6 +70,7 @@ export const OFFICEACE_ACCOUNTS_PATH = '/api/officeace/accounts'
 export const OFFICEACE_DOCK_PATH = '/api/officeace/dock'
 export const OFFICEACE_USAGE_PATH = '/api/officeace/usage'
 export const OFFICEACE_UNAVAILABLE_MODELS_PATH = '/api/officeace/unavailable-models'
+export const OFFICEACE_CONCURRENCY_PATH = '/api/officeace/concurrency'
 
 export interface OfficeAceRoutesDeps {
   /** 外层目录（主模型 + 已启用额外型号）；兼容旧调用方。 */
@@ -88,6 +91,7 @@ export interface OfficeAceRoutesDeps {
   setEnabledModels?: (ids: string[]) => void
   creditsCache?: OfficeAceCreditCache
   usageSnapshot?: () => Promise<UsageSnapshot>
+  activeConcurrency?: () => Record<string, number>
   claimOne?: (account: OfficeAceAccount, cache: OfficeAceCreditCache) => Promise<OfficeAceClaimOutcome>
   startLogin?: typeof startLogin
   logger?: { warn(...args: unknown[]): void }
@@ -568,6 +572,40 @@ export function contextWindowHandler(deps: OfficeAceRoutesDeps) {
   }
 }
 
+export function concurrencyHandler(deps: OfficeAceRoutesDeps) {
+  const snapshot = () => {
+    const s = readOfficeAceSettings()
+    return {
+      default: s.maxConcurrentPerAccount ?? 2,
+      caps: { ...(s.maxConcurrentOverrides ?? {}) },
+      active: deps.activeConcurrency?.() ?? {},
+      writable: true,
+    }
+  }
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    if (req.method === 'GET') return json(res, 200, snapshot())
+    if (req.method !== 'POST') return methodNotAllowed(res, 'GET, POST')
+    if (!sameOrigin(req)) return json(res, 403, { error: 'cross_origin_forbidden' })
+    try {
+      const body = await readJsonBody(req)
+      const id = typeof body.id === 'string' ? body.id.trim() : ''
+      if (id === '') return json(res, 400, { error: 'expected {"id": string, "value": number|null}' })
+      let value: number | null = null
+      if (body.value !== null && body.value !== undefined) {
+        if (typeof body.value !== 'number' || !Number.isInteger(body.value)
+          || body.value < 1 || body.value > MAX_OFFICEACE_CONCURRENT_CAP) {
+          return json(res, 400, { error: `value must be an integer between 1 and ${MAX_OFFICEACE_CONCURRENT_CAP}, or null` })
+        }
+        value = body.value
+      }
+      setOfficeAceMaxConcurrent(id, value)
+      return json(res, 200, snapshot())
+    } catch (error: unknown) {
+      return json(res, 500, { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+}
+
 export function maxTokensHandler(deps: OfficeAceRoutesDeps) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (req.method !== 'POST') return methodNotAllowed(res, 'POST')
@@ -893,6 +931,7 @@ export function registerOfficeAceRoutes(ctx: OfficeAceRouteContext, deps: Office
       [OFFICEACE_UNAVAILABLE_MODELS_PATH, unavailableModelsHandler(deps)],
       [OFFICEACE_CONTEXT_WINDOW_PATH, contextWindowHandler(deps)],
       [OFFICEACE_MAX_TOKENS_PATH, maxTokensHandler(deps)],
+      [OFFICEACE_CONCURRENCY_PATH, concurrencyHandler(deps)],
       [OFFICEACE_ACCOUNTS_PATH, accountsHandler(deps, sessions)],
       [OFFICEACE_DOCK_PATH, dockHandler(deps)],
       [OFFICEACE_USAGE_PATH, usageHandler(deps)],

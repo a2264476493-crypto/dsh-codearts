@@ -1010,3 +1010,162 @@ describe('officeace extra model context menu metadata', () => {
     })
   })
 })
+
+describe('officeace concurrency limit', () => {
+  it('OfficeAceConcurrencyLimiter caps per account, queues and wakes on release, cools capped accounts', async () => {
+    const { OfficeAceConcurrencyLimiter } = await import('../src/officeace/concurrency.ts')
+    const limiter = new OfficeAceConcurrencyLimiter({ getDefaultCap: () => 1, getOverrides: () => ({ b: 2 }) })
+    const first = await limiter.acquire(['a'])
+    expect(first?.id).toBe('a')
+    expect(limiter.activeCount('a')).toBe(1)
+
+    let secondAcquired = false
+    const secondPromise = limiter.acquire(['a'], { maxWaitMs: 2_000 }).then((s) => {
+      secondAcquired = true
+      return s
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(secondAcquired).toBe(false)
+    first!.release()
+    first!.release() // 幂等 release，不会把计数减成负数
+    const second = await secondPromise
+    expect(second?.id).toBe('a')
+    expect(limiter.activeCount('a')).toBe(1)
+    second!.release()
+
+    // a 撞上游并发超限冷却时，同批优先选冷却外的 b；b 也满/冷却则等待超时返回 null
+    limiter.noteUpstreamCap('a', 5_000)
+    const fromB = await limiter.acquire(['a', 'b'], { maxWaitMs: 200 })
+    expect(fromB?.id).toBe('b')
+    limiter.noteUpstreamCap('b', 5_000)
+    const none = await limiter.acquire(['a', 'b'], { maxWaitMs: 50 })
+    expect(none).toBeNull()
+    fromB!.release()
+  })
+
+  it('concurrencyHandler persists per-account caps with 1..16 validation and reset via null', async () => {
+    const { concurrencyHandler, OFFICEACE_CONCURRENCY_PATH } = await import('../src/officeace/routes.ts')
+    const handler = concurrencyHandler(baseDeps({ activeConcurrency: () => ({ 'acc-1': 1 }) }))
+    const getRes = fakeRes()
+    await handler(fakeReq('GET', OFFICEACE_CONCURRENCY_PATH), getRes as never)
+    expect(getRes.statusCode).toBe(200)
+    expect(JSON.parse(getRes.body)).toMatchObject({ default: 2, caps: {}, active: { 'acc-1': 1 }, writable: true })
+
+    const postRes = fakeRes()
+    await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { id: 'acc-1', value: 6 }), postRes as never)
+    expect(postRes.statusCode).toBe(200)
+    expect(JSON.parse(postRes.body).caps['acc-1']).toBe(6)
+
+    for (const bad of [0, 17, 1.5, '3']) {
+      const badRes = fakeRes()
+      await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { id: 'acc-1', value: bad }), badRes as never)
+      expect(badRes.statusCode).toBe(400)
+    }
+
+    const clearRes = fakeRes()
+    await handler(fakeReq('POST', OFFICEACE_CONCURRENCY_PATH, { id: 'acc-1', value: null }), clearRes as never)
+    expect(JSON.parse(clearRes.body).caps['acc-1']).toBeUndefined()
+  })
+
+  it('shim holds per-account slot for the whole SSE stream and queues concurrent requests locally', async () => {
+    const { writeOfficeAceSettings } = await import('../src/officeace/store.ts')
+    writeOfficeAceSettings({ maxConcurrentPerAccount: 1 })
+    const a1 = makeAccount('acc-one')
+    writeOfficeAceAccount(a1)
+
+    const realFetch = globalThis.fetch
+    let upInFlight = 0
+    let maxUpInFlight = 0
+    let upCalls = 0
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      if (url.endsWith('/chat/completions')) {
+        upCalls += 1
+        upInFlight += 1
+        maxUpInFlight = Math.max(maxUpInFlight, upInFlight)
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'))
+            await new Promise((r) => setTimeout(r, 60))
+            controller.enqueue(new TextEncoder().encode('data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12}}\n\ndata: [DONE]\n\n'))
+            controller.close()
+            upInFlight -= 1
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch)
+
+    const shim = createOfficeAceShim({ getAccount: () => a1, logger: { warn: () => {} } })
+    try {
+      await shim.ready
+      const send = async (): Promise<string> => {
+        const res = await realFetch(`${shim.baseUrl()}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${shim.token()}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+        })
+        expect(res.status).toBe(200)
+        return res.text()
+      }
+      const bodies = await Promise.all([send(), send(), send()])
+      for (const b of bodies) expect(b).toContain('[DONE]')
+      expect(upCalls).toBe(3)
+      // 上限为 1：上游在任意时刻最多只有 1 个在飞流，其余在本地排队，不压上游。
+      expect(maxUpInFlight).toBe(1)
+    } finally {
+      await shim.close()
+    }
+  })
+
+  it('shim cools account on upstream concurrency error and fails over to next account', async () => {
+    const a1 = makeAccount('acc-one')
+    const a2 = makeAccount('acc-two')
+    writeOfficeAceAccount(a1)
+    writeOfficeAceAccount(a2, { activate: false })
+
+    const realFetch = globalThis.fetch
+    const hitByAuth: string[] = []
+    vi.stubGlobal('fetch', (async (input: unknown, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url
+      if (url.startsWith('http://127.0.0.1:')) return realFetch(input as never, init)
+      const auth = String(init?.headers && (init.headers as Record<string, string>).Authorization)
+      hitByAuth.push(auth)
+      if (auth === basicHeader(a1)) {
+        return new Response(JSON.stringify({ error: { code: 'TM.00001041', message: 'concurrency limit' } }), { status: 429 })
+      }
+      return new Response('data: {"choices":[],"usage":{"total_tokens":9}}\n\ndata: [DONE]\n\n', {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }) as typeof fetch)
+
+    const shim = createOfficeAceShim({ getAccount: () => a1, logger: { warn: () => {} } })
+    try {
+      await shim.ready
+      const r1 = await realFetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${shim.token()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      })
+      expect(r1.status).toBe(200)
+      await r1.text()
+      expect(hitByAuth).toEqual([basicHeader(a1), basicHeader(a2)])
+
+      // 再发一发：acc-one 处于上游并发冷却期，直接被跳过，不再打它
+      hitByAuth.length = 0
+      const r2 = await realFetch(`${shim.baseUrl()}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${shim.token()}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'm1', messages: [{ role: 'user', content: 'hi' }], stream: true }),
+      })
+      expect(r2.status).toBe(200)
+      await r2.text()
+      expect(hitByAuth).toEqual([basicHeader(a2)])
+    } finally {
+      await shim.close()
+    }
+  })
+})

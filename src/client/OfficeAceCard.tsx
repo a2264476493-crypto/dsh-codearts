@@ -5,7 +5,7 @@
  * 用量热力图与横条 / TabPanel / RepoLink），数据契约对齐 `/api/officeace/*` 路由。
  *
  * 与码道的差异（均来自果办上游本身的能力边界）：
- *  - 无粘贴 Token、无排队、无并发槽位、无套餐外积分包购买链接；
+ *  - 无粘贴 Token、无上游排队、无套餐外积分包购买链接（本地并发上限步进器已对齐码道）；
  *  - 账号启停 + 切换当前账号（`Switch` 启用 + `⋯` 菜单切 active / 重登 / 删号）；
  *  - 额度「套餐到期」标的是套餐有效期 `periodEnd`（不是每日重置），另有「临期积分」提示；
  *  - 每日自动签到默认关闭（与码道一致）。
@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
-import { Button, Checkbox, SegmentedTabs, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, SegmentedTabs, StateDot, Tag, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SegmentedTab, StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { CodeArtsCreditSnapshot, CodeArtsWebUsage } from '../web-status.ts'
 import { CODEARTS_VERSION } from '../version.ts'
@@ -38,6 +38,8 @@ import styles from './CodeArtsPluginCard.module.css'
 
 /** 果办官方门户（纯字符串常量，避免从后端 credits.ts 引入 node:fs）。 */
 const OFFICEACE_PORTAL_URL = 'https://agentarts.huaweicloud.com/'
+const OFFICEACE_CONCURRENCY_API = '/api/officeace/concurrency'
+const MAX_OA_CONCURRENCY_UI = 8
 
 const STATUS_API = '/api/officeace/status'
 const ENABLED_MODELS_API = '/api/officeace/enabled-models'
@@ -221,6 +223,11 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   const [claimedIds, setClaimedIds] = useState<Record<string, boolean>>({})
   const [flagBusy, setFlagBusy] = useState<string | null>(null)
   const [accountMenuFor, setAccountMenuFor] = useState<string | null>(null)
+  // 果办自己的并发上限状态（本地 state，不共用码道 concurrency-store，避免两卡同时打开串值）。
+  const [concurrencyDefault, setConcurrencyDefault] = useState(2)
+  const [concurrencyCaps, setConcurrencyCaps] = useState<Record<string, number>>({})
+  const [concurrencySavingId, setConcurrencySavingId] = useState<string | null>(null)
+  const [concurrencyError, setConcurrencyError] = useState<string | null>(null)
 
   const [dockState, setDockState] = useState<OfficeAceDockState>(() => dockStateOf(null))
   const [dockSavingKeys, setDockSavingKeys] = useState<Set<string>>(new Set())
@@ -287,6 +294,43 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     }
   }, [applyExtraDoc])
 
+  const refreshConcurrency = useCallback(async (): Promise<void> => {
+    try {
+      const res = await fetch(OFFICEACE_CONCURRENCY_API, { headers: { Accept: 'application/json' } })
+      if (!res.ok) return
+      const data = (await res.json()) as { default?: number; caps?: Record<string, number> }
+      if (typeof data.default === 'number') setConcurrencyDefault(data.default)
+      if (data.caps && typeof data.caps === 'object') setConcurrencyCaps(data.caps)
+    } catch {
+      /* 老后端没有这条路由时保持默认 2 */
+    }
+  }, [])
+
+  const saveAccountConcurrency = useCallback(async (accountId: string, next: number): Promise<void> => {
+    const previous = concurrencyCaps
+    const before = previous[accountId] ?? concurrencyDefault
+    if (before === next || concurrencySavingId !== null) return
+    setConcurrencyCaps({ ...previous, [accountId]: next })
+    setConcurrencySavingId(accountId)
+    setConcurrencyError(null)
+    try {
+      const res = await fetch(OFFICEACE_CONCURRENCY_API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ id: accountId, value: next }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { default?: number; caps?: Record<string, number>; error?: string }
+      if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`)
+      if (typeof data.default === 'number') setConcurrencyDefault(data.default)
+      if (data.caps && typeof data.caps === 'object') setConcurrencyCaps({ ...data.caps })
+    } catch (error: unknown) {
+      setConcurrencyCaps(previous)
+      setConcurrencyError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setConcurrencySavingId(null)
+    }
+  }, [concurrencyCaps, concurrencyDefault, concurrencySavingId])
+
   const refresh = useCallback(async (force = false): Promise<void> => {
     try {
       const res = await fetch(force ? `${STATUS_API}?force=1` : STATUS_API, { headers: { Accept: 'application/json' } })
@@ -305,7 +349,8 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   useEffect(() => {
     void refresh(false)
     void loadSelection()
-  }, [refresh, loadSelection])
+    void refreshConcurrency()
+  }, [refresh, loadSelection, refreshConcurrency])
 
   // 积分 / 用量本地账本定期刷新（只读缓存，不触发上游 force）
   useEffect(() => {
@@ -952,16 +997,51 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                         todayRequests={status?.usage?.byAccountToday?.[account.id]?.requests ?? 0}
                         todayFailures={status?.usage?.failuresByAccountToday?.[account.id] ?? 0}
                         kvExtra={
-                          !account.active ? (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={busy || flagBusy === account.id}
-                              onClick={() => void switchActiveAccount(account.id)}
-                            >
-                              {t('oaMakeActive')}
-                            </Button>
-                          ) : undefined
+                          <>
+                            <span className={styles.accountConcurrencyInline}>
+                              <span className={styles.accountConcurrencyLabel}>{t('concurrencyLabel')}</span>
+                              <Tooltip label={t('oaConcurrencyHint')} side="top" portal maxWidth={280}>
+                                <span className={styles.concurrencyTip} tabIndex={0}>?</span>
+                              </Tooltip>
+                              <span
+                                className={styles.concurrencyStepper}
+                                role="group"
+                                aria-label={`${account.name || account.id} ${t('concurrencyLabel')}`}
+                              >
+                                <button
+                                  type="button"
+                                  className={styles.concurrencyButton}
+                                  aria-label={t('concurrencyLess')}
+                                  disabled={concurrencySavingId !== null || (concurrencyCaps[account.id] ?? concurrencyDefault) <= 1}
+                                  onClick={() => void saveAccountConcurrency(account.id, (concurrencyCaps[account.id] ?? concurrencyDefault) - 1)}
+                                >
+                                  −
+                                </button>
+                                <span className={styles.concurrencyValue} aria-live="polite">
+                                  {concurrencyCaps[account.id] ?? concurrencyDefault}
+                                </span>
+                                <button
+                                  type="button"
+                                  className={styles.concurrencyButton}
+                                  aria-label={t('concurrencyMore')}
+                                  disabled={concurrencySavingId !== null || (concurrencyCaps[account.id] ?? concurrencyDefault) >= MAX_OA_CONCURRENCY_UI}
+                                  onClick={() => void saveAccountConcurrency(account.id, (concurrencyCaps[account.id] ?? concurrencyDefault) + 1)}
+                                >
+                                  +
+                                </button>
+                              </span>
+                            </span>
+                            {!account.active && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={busy || flagBusy === account.id}
+                                onClick={() => void switchActiveAccount(account.id)}
+                              >
+                                {t('oaMakeActive')}
+                              </Button>
+                            )}
+                          </>
                         }
                         claiming={claimingId === account.id || claimingId === CLAIM_ALL}
                         claimedToday={claimedToday}
@@ -1051,6 +1131,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                   </div>
                 )}
               </div>
+              {concurrencyError !== null && <p className={styles.error}>{concurrencyError}</p>}
             </TabPanel>
 
             <TabPanel id={panelId('models')} labelledBy={tabId('models')} active={activeTab === 'models'}>

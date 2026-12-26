@@ -339,6 +339,10 @@ export interface OfficeAceSettings {
   contextWindowOverrides?: Record<string, number>
   /** 按模型覆盖最大输出 tokens。 */
   maxTokensOverrides?: Record<string, number>
+  /** 默认每账号并发上限（1–16，缺省 2，与码道默认一致）。 */
+  maxConcurrentPerAccount?: number
+  /** 按账号 id 覆盖并发上限（账号卡步进器写入，立即生效）。 */
+  maxConcurrentOverrides?: Record<string, number>
 }
 
 function cleanNumberMap(raw: unknown, max: number): Record<string, number> | undefined {
@@ -364,6 +368,12 @@ export function readOfficeAceSettings(): OfficeAceSettings {
     if (ctx !== undefined) out.contextWindowOverrides = ctx
     const maxOut = cleanNumberMap(raw.maxTokensOverrides, 10_000_000)
     if (maxOut !== undefined) out.maxTokensOverrides = maxOut
+    if (typeof raw.maxConcurrentPerAccount === 'number' && Number.isInteger(raw.maxConcurrentPerAccount)
+      && raw.maxConcurrentPerAccount >= 1 && raw.maxConcurrentPerAccount <= 16) {
+      out.maxConcurrentPerAccount = raw.maxConcurrentPerAccount
+    }
+    const concCaps = cleanNumberMap(raw.maxConcurrentOverrides, 16)
+    if (concCaps !== undefined) out.maxConcurrentOverrides = concCaps
     return out
   } catch {
     return {}
@@ -378,6 +388,9 @@ export function writeOfficeAceSettings(patch: OfficeAceSettings): OfficeAceSetti
   }
   if ('maxTokensOverrides' in patch && cleanNumberMap(patch.maxTokensOverrides, 10_000_000) === undefined) {
     delete next.maxTokensOverrides
+  }
+  if ('maxConcurrentOverrides' in patch && cleanNumberMap(patch.maxConcurrentOverrides, 16) === undefined) {
+    delete next.maxConcurrentOverrides
   }
   try {
     writeFileSync(officeAceSettingsPath(), JSON.stringify(next, null, 2), { mode: 0o600 })
@@ -402,6 +415,14 @@ export function setOfficeAceContextWindowOverride(modelId: string, window: numbe
   if (window === null) delete map[key]
   else map[key] = Math.floor(window)
   return writeOfficeAceSettings({ contextWindowOverrides: map })
+}
+
+export function setOfficeAceMaxConcurrent(accountId: string, value: number | null): OfficeAceSettings {
+  const key = accountId.trim()
+  const map: Record<string, number> = { ...(readOfficeAceSettings().maxConcurrentOverrides ?? {}) }
+  if (value === null) delete map[key]
+  else map[key] = Math.floor(value)
+  return writeOfficeAceSettings({ maxConcurrentOverrides: map })
 }
 
 export function setOfficeAceMaxTokensOverride(modelId: string, tokens: number | null): OfficeAceSettings {
