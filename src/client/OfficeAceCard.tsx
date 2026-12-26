@@ -35,7 +35,7 @@ import {
 } from './CardShared.tsx'
 import type { CardTab, ClaimResponse, ModelChoice, ModelSelectionDoc, ModelTestResult, Translate } from './CardShared.tsx'
 import { OFFICEACE_DOCK_REFRESH_EVENT } from './OfficeAceCreditDock.tsx'
-import { OFFICEACE_LOW_BALANCE_THRESHOLD } from './dock-line.ts'
+import { OFFICEACE_LOW_BALANCE_THRESHOLD, officeAceBalanceState } from './dock-line.ts'
 import styles from './CodeArtsPluginCard.module.css'
 
 const OFFICEACE_CONCURRENCY_API = '/api/officeace/concurrency'
@@ -116,6 +116,7 @@ function OfficeAceConcurrencyControl(props: OfficeAceConcurrencyControlProps) {
             commitText()
           } else if (e.key === 'Escape') {
             e.preventDefault()
+            e.stopPropagation()
             setText(String(value))
           }
         }}
@@ -364,6 +365,10 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
   const [reloginId, setReloginId] = useState<string | null>(null)
   const pollTimer = useRef<ReturnType<typeof setInterval> | null>(null)
   const ledgerSectionRef = useRef<HTMLDivElement | null>(null)
+  /** 「查看积分明细 →」点击后置位，切到用量页并等渲染就绪后再滚动定位（替代脆弱的 50ms setTimeout）。 */
+  const [pendingLedgerScroll, setPendingLedgerScroll] = useState(false)
+  /** 时间基准：每 30s 拨动一次，强制重渲染基于时间的文案（STS/登录有效期等），无需靠数据刷新。 */
+  const [nowTs, setNowTs] = useState<number>(() => Date.now())
 
   const [selection, setSelection] = useState<ModelSelectionDoc['selection'] | null>(null)
   const [draft, setDraft] = useState<string[]>([])
@@ -583,6 +588,21 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     return () => window.clearInterval(timer)
   }, [refresh])
 
+  // 基于时间的文案（STS/登录有效期）每 30s 拨动时间基准，过期后自动切换文案，不依赖数据刷新。
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowTs(Date.now()), 30_000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  // 切回浏览器标签页立即刷新一次状态（后台标签的定时器可能被节流，回来时补一次）。
+  useEffect(() => {
+    const onVisible = (): void => {
+      if (document.visibilityState === 'visible') void refresh(false)
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [refresh])
+
   // 收起窗口弹层前先提交尚未落库的草稿
   const closeWindow = useCallback((): void => {
     const id = windowOpenFor
@@ -597,6 +617,15 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     const outDraft = outputDrafts[id]
     if (outDraft !== undefined) void commitOutput(choice, outDraft)
   }, [windowOpenFor, selection, extraDoc, windowDrafts, outputDrafts])
+
+  // Esc 取消：丢弃未提交的规格草稿并收起弹层（不提交、不冒泡去关掉整个设置弹窗）。
+  const cancelWindow = useCallback((): void => {
+    const id = windowOpenFor
+    setWindowOpenFor(null)
+    if (id === null) return
+    clearDraftOf(setWindowDrafts, id)
+    clearDraftOf(setOutputDrafts, id)
+  }, [windowOpenFor])
 
   useEffect(() => {
     if (windowOpenFor === null) return
@@ -1118,6 +1147,31 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     .map(account => ({ account, ledger: creditFor(account.id)?.credits?.usageLedger }))
     .filter((entry): entry is { account: OfficeAceAccountRow; ledger: OfficeAceUsageLedger } => entry.ledger !== undefined)
 
+  // 「查看积分明细 →」：切到用量页后，等 DOM 提交（双层 rAF）再滚到官方明细区块；数据未就绪有兜底 timer。
+  useEffect(() => {
+    if (!pendingLedgerScroll || tab !== 'usage') return
+    let raf1 = 0
+    let raf2 = 0
+    let fallback = 0
+    const doScroll = (): boolean => {
+      const el = ledgerSectionRef.current
+      if (el === null) return false
+      el.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      setPendingLedgerScroll(false)
+      return true
+    }
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        if (!doScroll()) fallback = window.setTimeout(() => { doScroll() }, 400)
+      })
+    })
+    return () => {
+      cancelAnimationFrame(raf1)
+      cancelAnimationFrame(raf2)
+      window.clearTimeout(fallback)
+    }
+  }, [pendingLedgerScroll, tab, statusPhase, ledgerAccounts.length])
+
   const extraSelectableIds = (extraDoc?.choices ?? []).filter(c => c.available).map(c => c.id)
   const extraAllSelected = extraSelectableIds.length > 0 && extraSelectableIds.every(id => extraDraft.includes(id))
 
@@ -1158,7 +1212,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     if (stored !== '') primary.push(t('oaAccountStored', { time: stored }))
     const loginExp = account.refreshExpiresAt
     if (typeof loginExp === 'number' && Number.isFinite(loginExp) && loginExp > 0) {
-      primary.push(loginExp <= Date.now()
+      primary.push(loginExp <= nowTs
         ? t('oaAccountLoginExpired', { time: formatStored(loginExp) })
         : t('oaAccountLoginValidUntil', { time: formatStored(loginExp) }))
     }
@@ -1166,7 +1220,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
     if (primary.length > 0) lines.push(primary.join(' · '))
     const stsExp = account.expiresAt
     if (typeof stsExp === 'number' && Number.isFinite(stsExp) && stsExp > 0) {
-      lines.push(stsExp <= Date.now()
+      lines.push(stsExp <= nowTs
         ? t('oaAccountStsExpired', { time: formatStored(stsExp) })
         : t('oaAccountStsExpires', { time: formatStored(stsExp) }))
     }
@@ -1260,7 +1314,9 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                     const planExpireAt = snapshot?.planExpireAt
                     const expiringAt = snapshot?.expiringAt
                     const ledger = snapshot?.usageLedger
-                    const lowBalance = c !== undefined && c.total.remain > 0 && c.total.remain < OFFICEACE_LOW_BALANCE_THRESHOLD
+                    const balanceState = officeAceBalanceState(c?.total.remain)
+                    const lowBalance = balanceState === 'low'
+                    const exhausted = balanceState === 'exhausted'
                     const claimedToday = claimedIds[account.id] === true || snapshot?.welfare?.claimedToday === true
                     const activeNow = concurrencyActive[account.id] ?? 0
                     const capNow = concurrencyCaps[account.id] ?? concurrencyDefault
@@ -1278,16 +1334,17 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                     const loginExpired = typeof account.refreshExpiresAt === 'number'
                       && Number.isFinite(account.refreshExpiresAt)
                       && account.refreshExpiresAt > 0
-                      && account.refreshExpiresAt <= Date.now()
+                      && account.refreshExpiresAt <= nowTs
                     return (
                       <AccountCardView
                         key={account.id}
                         index={accountIndex}
                         name={account.name || account.id}
-                        titleTags={(account.active || loginExpired) ? (
+                        titleTags={(account.active || loginExpired || exhausted) ? (
                           <>
                             {account.active && <Tag tone="success">{t('oaCurrentAccount')}</Tag>}
                             {loginExpired && <Tag tone="warning">{t('oaAccountLoginExpiredTag')}</Tag>}
+                            {exhausted && <Tag tone="warning">{t('creditsDockExhausted')}</Tag>}
                           </>
                         ) : undefined}
                         planName={c?.planName}
@@ -1354,6 +1411,11 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                         formatPeriod={date => t('oaPlanExpire', { date: planExpireAt !== undefined ? formatStored(planExpireAt).split(' ')[0] : date })}
                         extraQuotaMeta={
                           <>
+                            {exhausted && (
+                              <span style={{ color: 'var(--dsw-alias-state-warn-label, var(--dsw-alias-label-secondary))' }}>
+                                {t('oaBalanceExhaustedInline')}
+                              </span>
+                            )}
                             {lowBalance && (
                               <span style={{ color: 'var(--dsw-alias-state-warn-label, var(--dsw-alias-label-secondary))' }}>
                                 {t('oaLowBalanceInline', { threshold: String(OFFICEACE_LOW_BALANCE_THRESHOLD) })}
@@ -1387,6 +1449,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                                     void saveAccountLabel(account.id)
                                   } else if (e.key === 'Escape') {
                                     e.preventDefault()
+                                    e.stopPropagation()
                                     setLabelEditingFor(null)
                                     setLabelDraft('')
                                   }
@@ -1464,9 +1527,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                                     onClick={() => {
                                       setAccountMenuFor(null)
                                       setTab('usage')
-                                      window.setTimeout(() => {
-                                        ledgerSectionRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })
-                                      }, 50)
+                                      setPendingLedgerScroll(true)
                                     }}
                                   >
                                     {t('creditsDetailLink')}
@@ -1590,6 +1651,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                           setWindowOpenFor(choice.id)
                         }}
                         onRequestClose={() => closeWindow()}
+                        onCancel={() => cancelWindow()}
                         onWindowDraft={value => setWindowDrafts(current => ({ ...current, [choice.id]: value }))}
                         onWindowCommit={raw => void commitWindow(choice, raw)}
                         onOutputDraft={value => setOutputDrafts(current => ({ ...current, [choice.id]: value }))}
@@ -1689,6 +1751,7 @@ export function OfficeAceCard({ t }: { t: Translate }): React.ReactElement {
                                       setWindowOpenFor(c.id)
                                     }}
                                     onRequestClose={() => closeWindow()}
+                                    onCancel={() => cancelWindow()}
                                     onWindowDraft={value => setWindowDrafts(current => ({ ...current, [c.id]: value }))}
                                     onWindowCommit={raw => void commitWindow(c, raw)}
                                     onOutputDraft={value => setOutputDrafts(current => ({ ...current, [c.id]: value }))}

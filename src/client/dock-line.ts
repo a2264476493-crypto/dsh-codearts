@@ -44,6 +44,28 @@ export const DOCK_SEGMENT_SEPARATOR = ' · '
 /** 果办积分低余额提醒阈值（剩余大于 0 且小于该值时，底栏与账号卡显示余额偏低提醒）。 */
 export const OFFICEACE_LOW_BALANCE_THRESHOLD = 10
 
+/**
+ * 果办余额状态分类（账号卡与积分条共用，避免两处判定不一致）：
+ *  - `unknown`：拿不到余额（creditsError / 未加载），不误报；
+ *  - `exhausted`：`< 1`（含 0、0.5），提示「已耗尽」；
+ *  - `low`：`>= 1` 且 `< threshold`，提示「余额偏低」；
+ *  - `ok`：`>= threshold`。
+ *
+ * 边界口径与积分条历史实现对齐（`< 1` 即已耗尽）；`0` 与 `0.5` 一致归入 exhausted，
+ * 不再出现「余额偏低」与「已耗尽」同时出现的矛盾。
+ */
+export type OfficeAceBalanceState = 'unknown' | 'exhausted' | 'low' | 'ok'
+
+export function officeAceBalanceState(
+  remain: number | null | undefined,
+  threshold: number = OFFICEACE_LOW_BALANCE_THRESHOLD,
+): OfficeAceBalanceState {
+  if (remain === null || remain === undefined || !Number.isFinite(remain)) return 'unknown'
+  if (remain < 1) return 'exhausted'
+  if (remain < threshold) return 'low'
+  return 'ok'
+}
+
 export function buildDockLine(
   parts: DockLineParts,
   t: (key: string, params?: Record<string, unknown>) => string,

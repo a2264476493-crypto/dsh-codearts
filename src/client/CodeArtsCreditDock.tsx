@@ -25,7 +25,7 @@ import { Button, StateDot, Tag } from '@deepseek-ai/dsh-client-ui-primitives'
 import { DEFAULT_DOCK_FLAGS, type CodeArtsDockFlags, type CodeArtsWebStatus } from '../web-status.ts'
 import type { UsageTotals } from '../usage.ts'
 import { stripModelSuffixes } from '../catalog.ts'
-import { buildDockLine, DOCK_SEGMENT_SEPARATOR, OFFICEACE_LOW_BALANCE_THRESHOLD } from './dock-line.ts'
+import { buildDockLine, DOCK_SEGMENT_SEPARATOR, OFFICEACE_LOW_BALANCE_THRESHOLD, officeAceBalanceState, type OfficeAceBalanceState } from './dock-line.ts'
 import { dockSnapshot, publishDock, subscribeDock } from './dock-store.ts'
 import { setLiveActiveProvider } from './live-store.ts'
 import {
@@ -546,9 +546,12 @@ export function CodeArtsCreditDock(props: CodeArtsCreditDockProps): ReactElement
 
   const showCredits = flags.credits && remain !== null
   const showQueue = flags.queue && queued !== null
-  /** 果办积分低余额判定：剩余 >0 且低于阈值（积分已用尽的用「已用尽」标签表达）。 */
-  const isLowBalance = (value: number | null): boolean =>
-    preciseCredits && value !== null && value > 0 && value < OFFICEACE_LOW_BALANCE_THRESHOLD
+  /**
+   * 果办余额状态（仅果办 preciseCredits 生效；码道不参与低余额/耗尽提示）：
+   * 统一走 `officeAceBalanceState`，保证 0 / 0.5 只算「已耗尽」、不再同时报「余额偏低」。
+   */
+  const balanceStateOf = (value: number | null): OfficeAceBalanceState =>
+    preciseCredits ? officeAceBalanceState(value) : 'unknown'
   // 工具行那个实例没有积分就什么都不画，别留一个零宽的 flex 子节点占位。
   // 「Model 及其右侧」关掉时，输入框下方那行只剩 Provider CodeArts 一段 —— 和
   // 「这一步没有可显示的东西」是两回事，所以这里不能连 provider 一起收掉，交给
@@ -769,7 +772,7 @@ export function CodeArtsCreditDock(props: CodeArtsCreditDockProps): ReactElement
                   <span style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                     {/* 余额 0 和「拿不到数」都是需要注意的状态（issue #20：合计很多不代表
                         这个号能用），所以圆点也退到 warning，不再显示成一切正常。果办低余额同样提示。 */}
-                    <StateDot state={row.remain === null || row.remain < 1 || isLowBalance(row.remain) ? 'warning' : 'done'} />
+                    <StateDot state={row.remain === null || row.remain < 1 || balanceStateOf(row.remain) === 'low' ? 'warning' : 'done'} />
                     <span
                       style={{
                         overflow: 'hidden',
@@ -784,7 +787,7 @@ export function CodeArtsCreditDock(props: CodeArtsCreditDockProps): ReactElement
                     {row.remain !== null && row.remain < 1 && (
                       <Tag tone="warning">{t('creditsDockExhausted')}</Tag>
                     )}
-                    {isLowBalance(row.remain) && (
+                    {balanceStateOf(row.remain) === 'low' && (
                       <Tag tone="warning">{t('oaLowBalanceTag')}</Tag>
                     )}
                   </span>
@@ -831,7 +834,7 @@ export function CodeArtsCreditDock(props: CodeArtsCreditDockProps): ReactElement
               </p>
             ))}
 
-          {rows.some(row => isLowBalance(row.remain)) && (
+          {rows.some(row => balanceStateOf(row.remain) === 'low') && (
             <p style={{ margin: 0, color: 'var(--dsw-alias-state-warn-label, var(--dsw-alias-label-secondary))' }}>
               {t('oaLowBalanceDockHint', { threshold: String(OFFICEACE_LOW_BALANCE_THRESHOLD) })}
             </p>

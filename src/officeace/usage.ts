@@ -34,7 +34,11 @@ export function officeAceUsageTracker(home?: string): CodeArtsUsageTracker {
 }
 
 export async function officeAceUsageSnapshot(home?: string): Promise<UsageSnapshot> {
+  // 复用宿主单例（保留本进程尚未落盘的最新增量），并每次把磁盘账本按 max 合并进来：
+  // 既解决「宿主单例只 load 一次、多进程/CLI 写同一账本时读方永久停在启动快照」的
+  // 长期偏差（本机实测 71 vs 167），又不会丢掉同进程写方还在落盘防抖里的增量。
   const tracker = officeAceUsageTracker(home)
   await tracker.load()
+  await tracker.reloadFromDiskMerging()
   return tracker.snapshot()
 }

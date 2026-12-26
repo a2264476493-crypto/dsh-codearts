@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { officeAceUsageSnapshot } from '../src/officeace/usage.ts'
 
 const run = promisify(execFile)
 
@@ -235,6 +236,39 @@ describe('usage', () => {
     expect(doc.days).toBe(0)
     expect(doc.schemaVersion).toBe(6)
   })
+
+  it('reads the OfficeAce ledger separately via `usage officeace`', async () => {
+    const d = new Date()
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    const totals = { requests: 3, promptTokens: 100, completionTokens: 20, totalTokens: 120, cachedTokens: 0, reasoningTokens: 0 }
+    await writeFile(join(home, '.officeace-usage.json'), JSON.stringify({
+      version: 1,
+      days: { [key]: { models: { 'glm-5.4': totals }, accounts: { 'ace-1': totals } } },
+    }), 'utf8')
+    const res = await cli(home, ['usage', 'officeace', '--json'])
+    expect(res.code).toBe(0)
+    const doc = JSON.parse(res.stdout) as { scope: string; today: { requests: number }; allTime: { requests: number } }
+    expect(doc.scope).toBe('officeace')
+    expect(doc.today.requests).toBe(3)
+    expect(doc.allTime.requests).toBe(3)
+  })
+
+  it('officeAceUsageSnapshot merges an external ledger rewrite instead of staying on the first-load snapshot', async () => {
+    const d = new Date()
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    const write = async (requests: number) => {
+      const totals = { requests, promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, reasoningTokens: 0 }
+      await writeFile(join(home, '.officeace-usage.json'), JSON.stringify({
+        version: 1,
+        days: { [key]: { models: { 'glm-5.4': totals }, accounts: { 'ace-1': totals } } },
+      }), 'utf8')
+    }
+    await write(5)
+    expect((await officeAceUsageSnapshot(home)).today.requests).toBe(5)
+    // 模拟另一个进程/CLI 把账本写新：同一进程的读路径应合并出新值（不再停在首次 load）。
+    await write(11)
+    expect((await officeAceUsageSnapshot(home)).today.requests).toBe(11)
+  })
 })
 
 describe('officeace diagnostics', () => {
@@ -268,7 +302,8 @@ describe('officeace diagnostics', () => {
     const res = await cli(home, ['officeace', '--json'])
     expect(res.stdout).toContain('"loginExpired": false')
     expect(res.stdout).toContain('"stsExpired": false')
-    expect(res.stdout).toContain('"refreshExpiresAt"')
+    expect(res.stdout).toContain('"loginExpiresAt"')
+    expect(res.stdout).not.toContain('"refreshExpiresAt"')
     expect(res.stdout + res.stderr).not.toContain(refreshSentinel)
     expect(res.stdout + res.stderr).not.toContain(accessSentinel)
     expect(res.stdout + res.stderr).not.toContain('secret-sentinel')

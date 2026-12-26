@@ -464,6 +464,8 @@ export interface ModelChoiceRowProps {
   onCheck: (on: boolean) => void
   onWindowOpen: () => void
   onRequestClose: () => void
+  /** Esc 取消：丢弃草稿并收起弹层（不提交），不再冒泡去关掉设置弹窗。 */
+  onCancel?: () => void
   onWindowDraft: (value: string) => void
   onWindowCommit: (raw: string) => void
   onOutputDraft: (value: string) => void
@@ -493,6 +495,8 @@ export interface ModelSpecControlProps {
   outputSaving: boolean
   onWindowOpen: () => void
   onRequestClose: () => void
+  /** Esc 取消：丢弃草稿并收起弹层（不提交）。缺省时仅阻止 Esc 冒泡关窗。 */
+  onCancel?: () => void
   onWindowDraft: (value: string) => void
   onWindowCommit: (raw: string) => void
   onOutputDraft: (value: string) => void
@@ -509,7 +513,7 @@ export interface ModelSpecControlProps {
 export function ModelSpecControl(props: ModelSpecControlProps): React.ReactElement {
   const {
     label, spec, writable, windowOpen, windowText, outputText,
-    windowSaving, outputSaving, onWindowOpen, onRequestClose,
+    windowSaving, outputSaving, onWindowOpen, onRequestClose, onCancel,
     onWindowDraft, onWindowCommit, onOutputDraft, onOutputCommit, t, compact = false,
   } = props
   const winNum = positiveNumberOrUndefined(windowText)
@@ -579,6 +583,11 @@ export function ModelSpecControl(props: ModelSpecControlProps): React.ReactEleme
                   if (e.key === 'Enter') {
                     e.preventDefault()
                     onRequestClose()
+                  } else if (e.key === 'Escape') {
+                    // Esc 只取消规格编辑：阻止冒泡，别把整个设置弹窗关掉；也不提交草稿。
+                    e.preventDefault()
+                    e.stopPropagation()
+                    onCancel?.()
                   }
                 }}
               />
@@ -622,6 +631,10 @@ export function ModelSpecControl(props: ModelSpecControlProps): React.ReactEleme
                     if (e.key === 'Enter') {
                       e.preventDefault()
                       onRequestClose()
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      onCancel?.()
                     }
                   }}
                 />
@@ -643,7 +656,7 @@ export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
   const {
     choice, checked, writable, savingModels, windowOpen, windowText, outputText,
     windowSaving, outputSaving, modelBusy, testingId, result,
-    onCheck, onWindowOpen, onRequestClose, onWindowDraft, onWindowCommit,
+    onCheck, onWindowOpen, onRequestClose, onCancel, onWindowDraft, onWindowCommit,
     onOutputDraft, onOutputCommit, onTest, t,
   } = props
   const label = modelName(choice)
@@ -667,6 +680,7 @@ export function ModelChoiceRow(props: ModelChoiceRowProps): React.ReactElement {
         outputSaving={outputSaving}
         onWindowOpen={onWindowOpen}
         onRequestClose={onRequestClose}
+        onCancel={onCancel}
         onWindowDraft={onWindowDraft}
         onWindowCommit={onWindowCommit}
         onOutputDraft={onOutputDraft}

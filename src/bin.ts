@@ -280,6 +280,51 @@ async function usage(jsonOutput: boolean): Promise<number> {
 }
 
 /**
+ * 果办（OfficeAce）本机用量。与 `usage`（码道账本）完全分离，读 `.officeace-usage.json`。
+ * 因为 `usage` 语义是码道口径，果办这边单独给 `usage officeace` 入口，避免两本账被误读。
+ */
+async function usageOfficeAce(jsonOutput: boolean): Promise<number> {
+  const snapshot = await officeAceUsageSnapshot()
+
+  if (jsonOutput) {
+    process.stdout.write(JSON.stringify({
+      schemaVersion: JSON_SCHEMA_VERSION,
+      version: CODEARTS_VERSION,
+      scope: 'officeace',
+      today: snapshot.today,
+      allTime: snapshot.allTime,
+      byModelToday: snapshot.byModelToday,
+      byAccountToday: snapshot.byAccountToday,
+      days: snapshot.days,
+      ...(snapshot.lastAt === undefined ? {} : { lastAt: snapshot.lastAt }),
+    }, null, 2) + '\n')
+    return 0
+  }
+
+  if (snapshot.allTime.requests === 0) {
+    process.stdout.write('no OfficeAce usage recorded yet (nothing sent through the OfficeAce channel on this machine)\n')
+    return 0
+  }
+  process.stdout.write(`OfficeAce today      ${snapshot.today.requests} request(s), in ${snapshot.today.promptTokens} / out ${snapshot.today.completionTokens} tokens\n`)
+  process.stdout.write(`OfficeAce all time   ${snapshot.allTime.requests} request(s), in ${snapshot.allTime.promptTokens} / out ${snapshot.allTime.completionTokens} tokens (${snapshot.days} day(s) kept)\n`)
+  if (snapshot.byModelToday.length > 0) {
+    process.stdout.write('today by model:\n')
+    for (const entry of snapshot.byModelToday) {
+      process.stdout.write(`  - ${entry.id}  ${entry.totals.requests} req  in ${entry.totals.promptTokens} / out ${entry.totals.completionTokens}\n`)
+    }
+  }
+  const accounts = Object.entries(snapshot.byAccountToday)
+  if (accounts.length > 0) {
+    process.stdout.write('today by account:\n')
+    for (const [id, totals] of accounts) {
+      process.stdout.write(`  - ${id.slice(0, 12)}…  ${totals.requests} req  in ${totals.promptTokens} / out ${totals.completionTokens}\n`)
+    }
+  }
+  process.stdout.write('note: OfficeAce channel only — a separate ledger from `dsh-codearts usage` (which is CodeArts).\n')
+  return 0
+}
+
+/**
  * 身份回填与重复账号清理。
  *
  * 背景：上游登录响应里的 `user_id` 是空串，插件原先只能拿 DPoP 公钥当账号键，
@@ -434,7 +479,8 @@ interface OfficeAceDoctorAccount {
   enabled: boolean
   storedAt?: number
   stsExpiresAt?: number
-  refreshExpiresAt?: number
+  /** 登录/refresh 有效期时间戳。CLI 输出用 loginExpiresAt 命名，避免粗粒度扫描把字段名里的 refresh 误判为凭据。 */
+  loginExpiresAt?: number
   stsExpired: boolean
   loginExpired: boolean
 }
@@ -486,7 +532,7 @@ async function officeaceDoctor(jsonOutput: boolean): Promise<number> {
     const stsExpiresAt = typeof account.expires === 'number' && Number.isFinite(account.expires) && account.expires > 0
       ? account.expires
       : undefined
-    const refreshExpiresAt = typeof account.refreshExpiresAt === 'number'
+    const loginExpiresAt = typeof account.refreshExpiresAt === 'number'
       && Number.isFinite(account.refreshExpiresAt)
       && account.refreshExpiresAt > 0
       ? account.refreshExpiresAt
@@ -499,9 +545,9 @@ async function officeaceDoctor(jsonOutput: boolean): Promise<number> {
       enabled: account.enabled !== false,
       ...(account.storedAt === undefined ? {} : { storedAt: account.storedAt }),
       ...(stsExpiresAt === undefined ? {} : { stsExpiresAt }),
-      ...(refreshExpiresAt === undefined ? {} : { refreshExpiresAt }),
+      ...(loginExpiresAt === undefined ? {} : { loginExpiresAt }),
       stsExpired: stsExpiresAt !== undefined && stsExpiresAt <= now,
-      loginExpired: refreshExpiresAt !== undefined && refreshExpiresAt <= now,
+      loginExpired: loginExpiresAt !== undefined && loginExpiresAt <= now,
     }
   })
 
@@ -529,6 +575,10 @@ async function officeaceDoctor(jsonOutput: boolean): Promise<number> {
   }
   if (!process.env.DSH_HOME) {
     hints.push('DSH_HOME is unset; files fell back to ~/.dsh — set DSH_HOME if your harness lives elsewhere.')
+  }
+  const legacyPath = officeAceAuthPath()
+  if (existsSync(legacyPath) && existsSync(accountsPath)) {
+    hints.push(`发现旧版单账号文件 .officeace-auth.json（${legacyPath}），当前已优先使用 .officeace-accounts.json；如确认无需兼容，可备份后手动删除旧文件（不要误删码道的 .codearts-auth.json）。`)
   }
   const notes: string[] = [
     'Live concurrency slots, cooling reasons and account credits are held in memory by the running plugin; check the OfficeAce card or bottom credit dock.',
@@ -578,11 +628,12 @@ async function officeaceDoctor(jsonOutput: boolean): Promise<number> {
 
   const stamp = (ms: number | undefined): string => ms === undefined ? '—' : new Date(ms).toISOString()
   process.stdout.write(`dsh-codearts officeace ${out.version}  (node ${out.node}, ${out.platform})\n`)
-  process.stdout.write(`accounts: ${out.accountsPath} (file exists: ${out.accountsFileExists ? 'yes' : 'no'}, legacy: ${out.legacyAuthFileExists ? 'yes' : 'no'})\n`)
+  process.stdout.write(`accounts: ${out.accountsPath} (file exists: ${out.accountsFileExists ? 'yes' : 'no'})\n`)
+  process.stdout.write(`legacy OfficeAce single-account file (.officeace-auth.json): ${out.legacyAuthFileExists ? `yes  (${legacyPath})` : 'no'}\n`)
   process.stdout.write(`  accounts: ${rows.length}\n`)
   for (const row of rows) {
     const tags = [row.active ? 'active' : '', row.enabled ? 'enabled' : 'disabled'].filter(Boolean).join(', ')
-    const login = row.loginExpired ? `login EXPIRED ${stamp(row.refreshExpiresAt)}` : `login until ${stamp(row.refreshExpiresAt)}`
+    const login = row.loginExpired ? `login EXPIRED ${stamp(row.loginExpiresAt)}` : `login until ${stamp(row.loginExpiresAt)}`
     const sts = row.stsExpired ? `STS expired ${stamp(row.stsExpiresAt)} (auto-refresh)` : `STS until ${stamp(row.stsExpiresAt)}`
     process.stdout.write(`    - ${row.name}  (${row.id.slice(0, 12)}${row.id.length > 12 ? '…' : ''})  [${tags}]\n`)
     process.stdout.write(`        ${login} · ${sts}\n`)
@@ -591,7 +642,7 @@ async function officeaceDoctor(jsonOutput: boolean): Promise<number> {
   process.stdout.write(`  ${JSON.stringify(settings)}\n`)
   process.stdout.write(`models: enabled=${out.models.enabledCount ?? 'all'}, extra=${out.models.extraEnabled.length}, extraRatios=${out.models.extraRatioCount}, unavailable=${out.models.unavailableCount}, snapshot=${out.models.snapshotExists ? `${out.models.snapshotModelCount} models @ ${stamp(out.models.snapshotSavedAt ?? undefined)}` : 'none'}\n`)
   process.stdout.write(`autoClaim: last=${out.autoClaim.lastDate ?? 'never'} (${out.autoClaim.lastOk === true ? 'ok' : out.autoClaim.lastOk === false ? 'failed' : 'n/a'}), recorded accounts=${out.autoClaim.accountsRecorded}\n`)
-  process.stdout.write(`usage: today ${out.usage.todayRequests} req (in ${out.usage.todayPromptTokens} / out ${out.usage.todayCompletionTokens} tokens), all-time ${out.usage.allTimeRequests} req\n`)
+  process.stdout.write(`OfficeAce usage: today ${out.usage.todayRequests} req (in ${out.usage.todayPromptTokens} / out ${out.usage.todayCompletionTokens} tokens), all-time ${out.usage.allTimeRequests} req  (separate ledger from \`usage\`, which is CodeArts)\n`)
   if (hints.length === 0) {
     process.stdout.write('no issues found\n')
   } else {
@@ -644,7 +695,7 @@ async function main(): Promise<void> {
         : action === 'models'
           ? await models(jsonOutput)
           : action === 'usage'
-            ? await usage(jsonOutput)
+            ? (positional[1] === 'officeace' ? await usageOfficeAce(jsonOutput) : await usage(jsonOutput))
             : action === 'officeace'
               ? await officeaceDoctor(jsonOutput)
               : await status(jsonOutput)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildDockLine, DOCK_SEGMENT_SEPARATOR, type DockLine } from '../src/client/dock-line.ts'
+import { buildDockLine, DOCK_SEGMENT_SEPARATOR, OFFICEACE_LOW_BALANCE_THRESHOLD, officeAceBalanceState, type DockLine } from '../src/client/dock-line.ts'
 import { en, zh } from '../src/client/locales.ts'
 
 /**
@@ -130,5 +130,31 @@ describe('Model 及其右侧的显隐', () => {
   it('打开时与省略该参数完全一致', () => {
     const parts = { provider: 'CodeArts', model: 'GLM-5.3', ratio: 'x0.79' }
     expect(buildDockLine(parts, t, true)).toEqual(buildDockLine(parts, t))
+  })
+})
+
+describe('果办余额状态分类（账号卡与积分条共用）', () => {
+  it('null / undefined / 非有限数 → unknown（拿不到余额不误报）', () => {
+    expect(officeAceBalanceState(null)).toBe('unknown')
+    expect(officeAceBalanceState(undefined)).toBe('unknown')
+    expect(officeAceBalanceState(Number.NaN)).toBe('unknown')
+    expect(officeAceBalanceState(Number.POSITIVE_INFINITY)).toBe('unknown')
+  })
+
+  it('0 与 0.5 都算 exhausted（不再同时报「余额偏低」）', () => {
+    expect(officeAceBalanceState(0)).toBe('exhausted')
+    expect(officeAceBalanceState(0.5)).toBe('exhausted')
+  })
+
+  it('1 .. 阈值以下算 low，达到阈值即 ok', () => {
+    expect(officeAceBalanceState(1)).toBe('low')
+    expect(officeAceBalanceState(9.99)).toBe('low')
+    expect(officeAceBalanceState(OFFICEACE_LOW_BALANCE_THRESHOLD)).toBe('ok')
+    expect(officeAceBalanceState(100)).toBe('ok')
+  })
+
+  it('阈值可覆盖（与默认常量口径一致）', () => {
+    expect(officeAceBalanceState(9, 10)).toBe('low')
+    expect(officeAceBalanceState(9, 5)).toBe('ok')
   })
 })
